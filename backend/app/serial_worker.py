@@ -6,11 +6,11 @@ from datetime import timedelta
 from sqlalchemy import delete, select
 
 from . import gateway
-from .db import Chapter, Job, Novel, SerialArc, SerialNote, SerialRun, SerialState, Session, now
+from .db import Chapter, Job, Novel, SerialArc, SerialNote, SerialRun, SerialState, Session, now, uid
 from .length import count_body_words, require_word_range
 from .serial_api import job_spend, stop, topology_matches
 from .serial_context import make_context
-from .serial_plan import (ARC_GUIDE, NOTE_GUIDE, PLAN_GUIDE, chapter_target, check_repetition,
+from .serial_plan import (ARC_GUIDE, NOTE_GUIDE, PLAN_GUIDE, allowed_events, chapter_minimum, chapter_target, check_repetition,
                           checked_arc, checked_note, checked_plan, new_threads, packed, volume_ranges)
 from .worker import JSON_SYSTEM, Cancelled, Superseded, lock_job, write_chapter
 
@@ -35,7 +35,7 @@ def reserve(job, phase):
         used = live.result["calls_used"]
         limit = live.payload.get("cost_limit")
         spend = job_spend(db, live) if limit is not None else None
-        if spend and spend["unpriced"] > live.payload.get("accepted_unpriced", 0):
+        if spend and spend["needs_confirmation"]:
             stop(live, "paused", "部分调用缺少完整计费信息，请核对供应商账单后继续")
             blocked = True
         elif spend and spend["estimated"] >= limit:
@@ -45,11 +45,15 @@ def reserve(job, phase):
             stop(live, "paused", "已达到本轮调用上限，请核对用量并增加累计上限后继续")
             blocked = True
         else:
-            live.result = {**live.result, "phase": phase, "calls_used": used + 1, "reason": ""}
+            usage_id = uid()
+            checked = {"_cost_checked_through": used} if spend is not None else {}
+            live.result = {**live.result, **checked, "_usage_id": usage_id,
+                           "phase": phase, "calls_used": used + 1, "reason": ""}
             live.lease_until = now() + timedelta(minutes=10)
             blocked = False
     if blocked:
         raise Superseded()
+    gateway.bind_usage(job.id, usage_id)
 
 
 def yield_queue(live, phase):
@@ -161,9 +165,14 @@ def stage(job, data):
 
 
 def extract(job, number, draft, threads, close_arc, history):
-    hints = [{k: row[k] for k in ("id", "status", "title", "clue", "plant", "due", "payoff")
-              if k != "payoff" or row["due"] <= number}
-             for row in threads if row["status"] != "resolved" and row["plant"] <= number]
+    hints = []
+    for row in threads:
+        allowed = allowed_events(row, number)
+        if allowed:
+            hint = {key: row[key] for key in ("id", "status", "title", "clue", "plant", "due")}
+            if "resolved" in allowed:
+                hint["payoff"] = row["payoff"]
+            hints.append({**hint, "allowed_events": allowed})
     data = {"stage": "continuity", "number": number, "title": draft["title"], "content": draft["content"],
             "active_threads": hints, "close_arc": close_arc, "prior_summaries": history if close_arc else []}
     value = completion(job, f"第 {number} 章 · 核对记忆与伏笔", "confirm", NOTE_GUIDE, data, 6500)
@@ -181,14 +190,21 @@ def record_states(db, row):
 
 def write_one(job, inputs):
     number, ctx, staged, threads, close_arc, history, recent = inputs
-    target = chapter_target(job.payload["total_words"], job.result["words"], job.count - job.current)
+    sizing = (job.payload["total_words"], job.result["words"], job.count - job.current)
+    target = chapter_target(*sizing)
+    floor = chapter_minimum(*sizing)
+    # A paused pre-upgrade chapter may already have scenes against the old
+    # slightly larger target. Honour its exact budgets without rewriting it.
+    old_target = max(target, (floor * 10 + 8) // 9)
+    if staged and staged.get("target") == old_target and old_target <= 6000:
+        target = old_target
     final = job.current + 1 == job.count
     draft = staged.get("draft")
     if not draft:
         title, content, report, length = write_chapter(
-            job, ctx, number, target=target, staged=staged,
+            job, ctx, number, target=target, staged=staged, minimum_words=floor,
             reserve=lambda phase: reserve(job, phase), on_scene=lambda state: stage(job, state), finale=final)
-        require_word_range(content, target)
+        require_word_range(content, target, minimum_words=floor)
         try:
             content.encode("utf8")
         except ValueError:
@@ -208,7 +224,7 @@ def write_one(job, inputs):
         if (book.context_revision != run.context_revision or not topology_matches(db, live)
                 or live.current != job.current or number != live.result["start_number"] + live.current):
             raise ValueError("资料或章节已变更，不能保存旧结果")
-        words = require_word_range(draft["content"], target)
+        words = require_word_range(draft["content"], target, minimum_words=floor)
         total = live.result["words"] + words
         if final and total < job.payload["total_words"]:
             raise ValueError("全书实际字数不足，未标记完成")
@@ -278,7 +294,8 @@ def run_step(job: Job):
         # Rebuild earlier rounds before planning. The active job pays for
         # each call, while quote sources and thread IDs stay in their original round.
         stale = db.scalar(select(SerialNote).where(SerialNote.novel_id == job.novel_id,
-                          SerialNote.stale.is_(True), SerialNote.number < number)
+                          SerialNote.stale.is_(True), SerialNote.number < number,
+                          SerialNote.number.not_in(job.payload.get("skip_notes", [])))
                           .order_by(SerialNote.number).limit(1))
         if stale:
             source = db.get(Chapter, stale.chapter_id)

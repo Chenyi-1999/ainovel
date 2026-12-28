@@ -1,3 +1,4 @@
+import { copyToClipboard } from "../../copyText";
 import { useRef, useState } from 'react';
 import type { Prompt } from './shared';
 import { promptSourceName, runnablePrompt, safeGithubRepository, selectPromptText } from './studioPolicy';
@@ -10,10 +11,7 @@ export function PromptText({ title, body }: { title: string; body: string }) {
     <label>{title}<textarea ref={field} className="studio-code" aria-label={title} readOnly rows={10} value={body} spellCheck={false} /></label>
     <div className="studio-actions">
       <button className="button outline small" type="button" onClick={async () => {
-        try {
-          await navigator.clipboard.writeText(body);
-          setNotice('已请求复制全文；也可点击全选正文后手动复制。');
-        } catch { setNotice('自动复制不可用，请点击全选正文后手动复制。'); }
+        setNotice(await copyToClipboard(body) ? '已复制全文。' : '自动复制不可用，请点击全选正文后手动复制。');
       }}>复制全文</button>
       <button className="button outline small" type="button" onClick={() => {
         if (field.current) selectPromptText(field.current);

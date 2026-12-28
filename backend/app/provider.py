@@ -69,7 +69,7 @@ def provider_status(request: Request):
         raise HTTPException(503, str(exc)) from None
 
 
-async def validated_input(request: Request):
+async def parse_credential(request: Request, *, preview=False):
     require_secure_entry(request)
     if gateway.provider_path() is None or gateway.transport() != "http":
         raise HTTPException(403, "此实例未启用网页 API 配置，请使用服务端环境配置")
@@ -82,14 +82,41 @@ async def validated_input(request: Request):
         body.extend(chunk)
     try:
         data = json.loads(body)
-        if not isinstance(data, dict) or set(data) != {"base_url", "model", "api_key"}:
+        fields = {"base_url", "api_key"} if preview else {"base_url", "model", "api_key"}
+        if not isinstance(data, dict) or set(data) != fields:
             raise ValueError()
+        if preview:
+            data["model"] = "catalog-preview"
     except (ValueError, RecursionError):
         raise HTTPException(422, "请输入完整的接口地址、模型和 API 密钥") from None
     try:
         return gateway.web_credential(data, secrets.token_hex(16))
     except ValueError as exc:
         raise HTTPException(422, str(exc)) from None
+
+
+async def validated_input(request: Request):
+    return await parse_credential(request)
+
+
+async def preview_input(request: Request):
+    return await parse_credential(request, preview=True)
+
+
+def check_destination(selected, previous):
+    for reserved in (previous, gateway.environment_credential()):
+        if (reserved.api_key and reserved.base_url != selected.base_url
+                and secrets.compare_digest(reserved.api_key.encode(), selected.api_key.encode())):
+            raise HTTPException(422, "更换接口地址时，请填写新接口签发的 API 密钥")
+
+
+@router.post("/models")
+def preview_models(selected=Depends(preview_input)):
+    try:
+        check_destination(selected, gateway.credential())
+        return {"models": gateway.discover_models(selected)}
+    except ValueError:
+        raise HTTPException(502, "无法读取目录，请核对密钥，或手动输入模型名称") from None
 
 
 @router.put("")
@@ -104,10 +131,7 @@ def configure_provider(request: Request, selected=Depends(validated_input), db=D
             if secrets.compare_digest(previous.api_key.encode(), selected.api_key.encode()):
                 db.commit()
                 return public_data(request, previous)
-        for reserved in (previous, gateway.environment_credential()):
-            if (reserved.api_key and reserved.base_url != selected.base_url
-                    and secrets.compare_digest(reserved.api_key.encode(), selected.api_key.encode())):
-                raise HTTPException(422, "更换接口地址时，请填写新接口签发的 API 密钥")
+        check_destination(selected, previous)
         gateway.save_credential(selected)
     except (OSError, ValueError):
         raise HTTPException(503, "无法更新 API 配置，请检查专用配置目录及权限") from None

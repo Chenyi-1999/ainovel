@@ -11,8 +11,8 @@ def count_body_words(content: str) -> int:
     return sum(not character.isspace() for character in content)
 
 
-def word_bounds(target_words: int) -> tuple[int, int]:
-    return (target_words * 9 + 9) // 10, target_words * 11 // 10
+def word_bounds(target_words: int, *, minimum_words: int = 0) -> tuple[int, int]:
+    return max(minimum_words, (target_words * 9 + 9) // 10), target_words * 11 // 10
 
 
 def scene_count(target_words: int) -> int:
@@ -39,9 +39,9 @@ def require_replacements(value, count: int) -> dict[int, str]:
     return entries
 
 
-def require_word_range(content: str, target_words: int) -> int:
+def require_word_range(content: str, target_words: int, *, minimum_words: int = 0) -> int:
     actual = count_body_words(content)
-    minimum, maximum = word_bounds(target_words)
+    minimum, maximum = word_bounds(target_words, minimum_words=minimum_words)
     if not minimum <= actual <= maximum:
         raise ValueError(f"章节正文字数不达标：目标 {target_words} 字，实际 {actual} 字，允许 {minimum}–{maximum} 字（不含空白和标题）；未保存本章，请重试")
     return actual

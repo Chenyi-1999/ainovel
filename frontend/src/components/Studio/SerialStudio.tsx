@@ -1,3 +1,4 @@
+import { copyToClipboard } from "../../copyText";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { BookOpen, Clipboard, FileText, Pause, Play, Plus, RefreshCw, Settings2, Sparkles } from "lucide-react";
 import { callLimit, isActiveJob, isResumableSerial, serialBudget, serialEstimate, serialStatus, serialStyles, type SerialStyle } from "../../serialPolicy";
@@ -32,7 +33,7 @@ export type SerialJob = {
   error?: string;
   updated_at?: string;
   cancel_requested?: boolean;
-  payload?: { cost_limit?: number; accepted_unpriced?: number; total_words?: number; max_calls?: number; target_words?: number };
+  payload?: { cost_limit?: number; total_words?: number; max_calls?: number; target_words?: number };
   result?: {
     phase?: string;
     calls_used?: number;
@@ -46,7 +47,7 @@ export type SerialJob = {
   };
 };
 
-type SerialDetails = { job: SerialJob | null; plan: Plan | null; arc: Arc | null; notes: Note[]; threads: Thread[]; arcs: Arc[]; changed: boolean; stale_notes?: number; spend?: { estimated: number; unpriced: number } };
+type SerialDetails = { job: SerialJob | null; plan: Plan | null; arc: Arc | null; notes: Note[]; threads: Thread[]; arcs: Arc[]; changed: boolean; stale_notes?: number; unavailable_notes?: number[]; skips_confirmed?: boolean; spend?: { estimated: number; unpriced: number; needs_confirmation: boolean } };
 type Props = {
   api: Api;
   novelId: string;
@@ -76,7 +77,8 @@ function describePlan(plan: Plan, arc: Arc | null) {
     "主要人物", ...plan.characters.map(c => `${c.name} · ${c.role}\n动机　${c.motivation}\n人物弧线　${c.arc}`),
     "分卷规划", ...plan.volumes.map(v => `${v.title} · ${range(v.start, v.end)}\n${v.summary}`),
     "伏笔", ...plan.threads.map(t => `${t.title}\n第 ${t.plant} 章埋设　${t.clue}\n第 ${t.due} 章回收　${t.payoff}`),
-    ...(arc ? ["当前副本", arc.title, arc.location, arc.goal, arc.obstacle, arc.turn, arc.outcome,
+    ...(arc ? ["所选副本 · " + range(arc.start, arc.end), arc.title, "地点　" + arc.location, "目标　" + arc.goal,
+      "阻碍　" + arc.obstacle, "转折　" + arc.turn, "收束　" + arc.outcome,
       ...arc.chapters.map(c => `第 ${c.number} 章 ${c.title}\n小情节　${c.beat}\n章末　${c.ending}`)] : []),
   ].join("\n\n");
 }
@@ -102,7 +104,8 @@ export default function SerialStudio({
   const arcRequest = useRef<AbortController>();
   const [costLine, setCostLine] = useState("");
   const [resumeLine, setResumeLine] = useState<string | null>(null);
-  const [acceptUnpriced, setAcceptUnpriced] = useState(false);
+  const [acceptedBilling, setAcceptedBilling] = useState("");
+  const [acceptedSkips, setAcceptedSkips] = useState("");
   const [totalWords, setTotalWords] = useState("1000000");
   const [targetWords, setTargetWords] = useState("2000");
   const [style, setStyle] = useState<SerialStyle>("auto");
@@ -145,7 +148,7 @@ export default function SerialStudio({
     setArcError("");
     setCostLine("");
     setResumeLine(null);
-    setAcceptUnpriced(false);
+    setAcceptedBilling("");
     setHasOlder(true);
     setOlderError("");
     setResumeCalls(null);
@@ -180,7 +183,14 @@ export default function SerialStudio({
   const spend = detailMatches ? details.spend : undefined;
   const activeLimit = job?.payload?.cost_limit;
   const nextLimit = resumeLine ?? (activeLimit ? String(activeLimit) : "");
-  const needsApproval = !!nextLimit && (spend?.unpriced ?? 0) > (job?.payload?.accepted_unpriced ?? 0);
+  const needsApproval = !!nextLimit && !!spend?.needs_confirmation;
+  const billingSignature = [jobId, job?.updated_at, callsUsed, spend?.unpriced, spend?.estimated].join("/");
+  const acceptUnpriced = !!needsApproval && acceptedBilling === billingSignature;
+  const unavailable = details?.unavailable_notes ?? [];
+  const skipSignature = [jobId, job?.updated_at, ...unavailable].join("/");
+  const refreshCount = Math.max(0, (details?.stale_notes ?? 0) - unavailable.length);
+  const requiresSkip = !!unavailable.length && !(paused && details?.skips_confirmed);
+  const skipBlocked = requiresSkip && acceptedSkips !== skipSignature;
   const limitMet = !!nextLimit && Number(nextLimit) <= (spend?.estimated ?? 0);
   const notes = detailMatches ? [...new Map([...older, ...details.notes].map(note => [note.number, note])).values()].sort((a, b) => b.number - a.number) : [];
   const abortOlder = useRef<AbortController>();
@@ -219,6 +229,10 @@ export default function SerialStudio({
     setBusy(true);
     setError("");
     try {
+      // Never carry an acknowledgement into a later attempt, even if a
+      // successful server response is lost before it reaches this tab.
+      setAcceptedBilling("");
+      setAcceptedSkips("");
       const updated = await fn();
       if (updated.status === "pending") {
         abortOlder.current?.abort();
@@ -226,7 +240,6 @@ export default function SerialStudio({
         setPastArcs([]);
         setArchiveArc("");
         setArcMore(true);
-        setAcceptUnpriced(false);
         setOlder([]);
         setHasOlder(true);
       }
@@ -243,7 +256,7 @@ export default function SerialStudio({
 
   const start = (event: React.FormEvent) => {
     event.preventDefault();
-    if (!canStart || busy || locked || hasUnsavedDraft || !apiReady || !estimate) return;
+    if (!canStart || skipBlocked || busy || locked || hasUnsavedDraft || !apiReady || !estimate) return;
     const budgetValue = callLimit(budgetInput);
     if (!budgetValue) return;
     const spec = {
@@ -251,6 +264,7 @@ export default function SerialStudio({
       instructions: instructions.trim(), pause_after: pauseAfter, max_calls: budgetValue,
       ...(selectedTemplate && { prompt_template_id: selectedTemplate }),
       ...(costLine && { cost_limit: Number(costLine) }),
+      ...(requiresSkip && { skip_notes: unavailable }),
     };
     if (pauseAfter === 0 && !window.confirm(`连续写作将新增至少 ${n(spec.total_words)} 字，最多尝试调用模型 ${n(budgetValue)} 次。确认开始？`)) return;
     const signature = JSON.stringify(spec);
@@ -269,11 +283,12 @@ export default function SerialStudio({
     event.preventDefault();
     if (!job?.updated_at || !paused || busy || locked || hasUnsavedDraft || !apiReady || !detailMatches || (details.changed && !refreshContext)) return;
     const limit = callLimit(resumeInput, minimumResumeBudget);
-    if (!limit || limitMet || (needsApproval && !acceptUnpriced)) return;
+    if (!limit || skipBlocked || limitMet || (needsApproval && !acceptUnpriced)) return;
     if (resumeMode === 0 && !window.confirm(`将持续写到目标，剩余调用额度最多 ${n(limit - callsUsed)} 次。确认继续？`)) return;
     void perform(() => api<SerialJob>(`/jobs/${job.id}/resume`, post({
       max_calls: limit, pause_after: resumeMode, refresh_context: details.changed && refreshContext,
       expected_updated_at: job.updated_at,
+      ...(requiresSkip && { skip_notes: unavailable }),
       ...(nextLimit && { cost_limit: Number(nextLimit), accept_unpriced: needsApproval && acceptUnpriced }),
     })));
   };
@@ -312,11 +327,10 @@ export default function SerialStudio({
   const copyPlan = async () => {
     if (!plan) return;
     const text = describePlan(plan, selectedArc);
-    try {
-      await navigator.clipboard.writeText(text);
+    if (await copyToClipboard(text)) {
       setCopyMessage("规划已复制。");
       setManualCopy("");
-    } catch {
+    } else {
       setManualCopy(text);
       setCopyMessage("请在下方文本框里选中并复制规划。");
     }
@@ -372,10 +386,18 @@ export default function SerialStudio({
       {apiReady === false && <button type="button" className="button soft small" onClick={onSettings}><Settings2 size={15} /> 模型设置</button>}
     </div>}
     {hasUnsavedDraft && !active && <p className="studio-callout">继续前，请先保存{dirty && outlineDirty ? "正文和大纲" : dirty ? "正文" : "大纲"}中的修改。</p>}
-    {!active && !!details?.stale_notes && <p className="studio-callout" role="status">
-      前文有 {n(details.stale_notes)} 章记忆待更新。启动后会先逐章刷新，再规划或续写。
+    {!active && refreshCount > 0 && <p className="studio-callout" role="status">
+      前文有 {n(refreshCount)} 章记忆待更新。启动后会先逐章刷新，再规划或续写。
       每章至少使用一次调用，计入本轮上限。原稿保持不变。
     </p>}
+    {!active && !!unavailable.length && (paused || canStart) && <div className="studio-callout">
+      第 {unavailable.slice(0, 12).join("、")}{unavailable.length > 12 ? " 等 " + n(unavailable.length) : ""} 章
+      原文不足 4 字或超过 24,000 字，无法核对原句。可先整理正文，或保留原稿并跳过这些机器笔记。
+      {requiresSkip ? <label className="studio-check serial-context-check">
+        <input type="checkbox" checked={!skipBlocked} onChange={e => setAcceptedSkips(e.target.checked ? skipSignature : "")} />
+        本轮跳过以上笔记，不采用旧引文和人物状态。
+      </label> : <p>本轮已确认跳过，旧笔记继续停用。</p>}
+    </div>}
     {paused && job && <form className="serial-form studio-fields" onSubmit={resume}>
       <h3>继续创作</h3>
       {detailMatches && details.changed && <label className="studio-check serial-context-check">
@@ -395,14 +417,14 @@ export default function SerialStudio({
       </label>
       {limitMet && <p className="studio-callout">估算已达到暂停线。核对账单后可调高金额再继续。</p>}
       {needsApproval && <label className="studio-check serial-context-check">
-        <input type="checkbox" checked={acceptUnpriced} onChange={e => setAcceptUnpriced(e.target.checked)} />
+        <input type="checkbox" checked={acceptUnpriced} onChange={e => setAcceptedBilling(e.target.checked ? billingSignature : "")} />
         我已核对账单，接受 {spend?.unpriced} 次调用缺少完整计费信息，继续写作。
       </label>}
       <p className="serial-subtle">估算按上次返回的用量检查，可能超出一次请求的费用。请在供应商端设置硬预算。</p>
       <p className="serial-subtle">{callsUsed >= budget ? "已用完调用预算。提高累计上限后再继续。" : "继续时从已保存章节接着写。"}继续后会向当前模型发送本书必要资料和未完成分节，供应商收到的请求可能计费。</p>
       {resumeCalls !== null && <div><button className="text-button" type="button" onClick={() => setResumeCalls(null)}>采用建议上限</button></div>}
       <div className="studio-actions"><button type="submit" className="button primary"
-        disabled={!job.updated_at || limitMet || (needsApproval && !acceptUnpriced) || busy || locked || hasUnsavedDraft || !apiReady || !detailMatches || (details.changed && !refreshContext) || !callLimit(resumeInput, minimumResumeBudget)}>
+        disabled={!job.updated_at || skipBlocked || limitMet || (needsApproval && !acceptUnpriced) || busy || locked || hasUnsavedDraft || !apiReady || !detailMatches || (details.changed && !refreshContext) || !callLimit(resumeInput, minimumResumeBudget)}>
         <Play size={16} /> 继续连载
       </button><button type="button" className="button outline" disabled={busy || locked} onClick={finish}>结束本轮</button></div>
     </form>}
@@ -425,6 +447,7 @@ export default function SerialStudio({
           <option value={0}>连续写到目标</option>
         </select></label>
       </div>
+      <p className="serial-subtle">全书按新增正文计数，含标点，排除章名和空白。每章目标随剩余字数调整，通常允许上下浮动 10%，收官章须补足总字数。</p>
       {planningStyle && <p className="serial-subtle">作品风格要求　{planningStyle}</p>}
       <label>补充创作要求（可选）
         <textarea value={instructions} maxLength={1_500} rows={3} onChange={e => setInstructions(e.target.value)}
@@ -451,7 +474,7 @@ export default function SerialStudio({
         <p className="serial-subtle">按模型设置中的输入和输出单价计算，金额单位随单价。每次调用前检查已记录用量，达到金额或缺少完整用量即暂停。可能超出一次请求的费用，硬预算请在供应商端设置。</p>
       </details>
       <div className="studio-actions">
-        <button type="submit" className="button primary" disabled={busy || locked || hasUnsavedDraft || !apiReady || !estimate || !callLimit(budgetInput)}>
+        <button type="submit" className="button primary" disabled={skipBlocked || busy || locked || hasUnsavedDraft || !apiReady || !estimate || !callLimit(budgetInput)}>
           <Sparkles size={17} /> {pauseAfter === -1 ? "生成全书规划" : pauseAfter === 1 ? "生成规划并试写" : "开始连续写作"}
         </button>
         <span className="serial-subtle">必要创作资料会发送给当前模型。按章保存，关闭网页后也会继续。</span>

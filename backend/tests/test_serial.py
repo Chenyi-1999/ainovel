@@ -12,7 +12,7 @@ from app import gateway, serial_api, worker
 from app.db import Chapter, Job, SerialArc, SerialNote, SerialRun, SerialState, Session, now
 from app.length import count_body_words, word_bounds
 from app.serial_context import latest_states
-from app.serial_plan import (advance_threads, bounded, chapter_target, check_repetition, checked_arc, checked_note,
+from app.serial_plan import (advance_threads, bounded, chapter_minimum, chapter_target, check_repetition, checked_arc, checked_note,
                              checked_plan, new_threads, relevant_threads, volume_ranges)
 from app.serial_worker import reserve
 
@@ -282,9 +282,12 @@ def test_measured_total_is_covered_even_if_every_chapter_hits_lower_bound(total,
     for remaining in range(chapters, 0, -1):
         target = chapter_target(total, written, remaining)
         assert 300 <= target <= 6000
-        written += word_bounds(target)[0]
+        minimum, maximum = word_bounds(target, minimum_words=chapter_minimum(total, written, remaining))
+        assert minimum <= target <= maximum
+        written += minimum
         assert total - written <= 5400 * (remaining - 1)
     assert written >= total
+
 
 @pytest.mark.parametrize("edit_while_paused", [True, False])
 def test_prior_round_rebuilt_before_continuation(client, novel, mock, edit_while_paused):
@@ -335,7 +338,7 @@ def test_usage_pause_line_is_cumulative_and_checked_before_next_request(client, 
     partial = drain(client, job)
     assert partial["status"] == "paused" and partial["result"]["saved_sections"] == 1
     assert len(mock) == 3 and "金额" in partial["result"]["reason"]
-    assert client.get(url).json()["spend"] == {"estimated": .06, "unpriced": 0}
+    assert client.get(url).json()["spend"] == {"estimated": .06, "unpriced": 0, "needs_confirmation": False}
     assert client.post(f"/api/jobs/{job['id']}/resume", json=resume_body(client, job)).status_code == 409
     resume(client, job, cost_limit=.5)
     assert drain(client, job)["status"] == "succeeded"
@@ -362,3 +365,111 @@ def test_past_arcs_use_job_and_exclusive_cursor(client, novel, mock):
     assert client.get(url, params={"job_id": job["id"], "before": 1}).json()["arcs"] == []
     page = client.get(url, params={"job_id": job["id"], "before": 2}).json()
     assert [a["start"] for a in page["arcs"]] == [1]
+
+def test_even_serial_keeps_last_chapter_at_requested_length(client, novel, mock):
+    job = start(client, novel, total_words=4000, target_words=2000)
+    final = drain(client, job)
+    assert final["result"]["words"] == 4000
+    assert final["result"]["last_length"]["target_words"] == 2000
+    audits = [item[1] for item in mock if item[0] == "audit"]
+    assert [a["min_words"] for a in audits] == [1800, 2000]
+    assert [a["max_words"] for a in audits] == [2200, 2200]
+
+
+def test_final_chapter_under_total_is_never_published(client, novel, mock, monkeypatch):
+    job = start(client, novel, total_words=2000, target_words=2000)
+    step()
+    step()
+    real = gateway.complete
+
+    def short(*args, **kwargs):
+        data = json.loads(real(*args, **kwargs))
+        if args[2] == "write":
+            data["scenes"][0]["content"] = data["scenes"][0]["content"][:-10]
+        return json.dumps(data)
+    monkeypatch.setattr(gateway, "complete", short)
+    step()
+    assert fetch(client, job)["status"] == "pending"
+    assert not client.get(prefix(novel) + "/chapters").json()
+    assert "1990" in fetch(client, job)["result"]["reason"]
+    monkeypatch.setattr(gateway, "complete", real)
+    with Session() as db:
+        db.get(Job, job["id"]).lease_until = now() - timedelta(seconds=1)
+        db.commit()
+    assert drain(client, job)["result"]["words"] == 2000
+
+
+def test_late_pricing_cannot_cover_a_later_missing_receipt(client, novel, mock, monkeypatch):
+    assert client.patch("/api/settings", json={"input_price_per_million": 1,
+                                               "output_price_per_million": 5}).status_code == 200
+    original = gateway.complete
+    delayed = []
+    def answer(novel_id, job_id, purpose, prompt, system, **kw):
+        if not delayed:
+            from contextvars import copy_context
+            delayed.append(copy_context())
+        elif len(mock) == 1:
+            # A response from the first request reaches us during the second.
+            delayed[0].run(gateway.record_usage, novel_id, job_id, "outline", "fixture", gateway.settings(), 100, 100)
+        else:
+            gateway.record_usage(novel_id, job_id, purpose, "fixture", gateway.settings(), 100, 100)
+        return original(novel_id, job_id, purpose, prompt, system, **kw)
+    monkeypatch.setattr(gateway, "complete", answer)
+    job = start(client, novel, cost_limit=5)
+    assert drain(client, job)["status"] == "paused" and len(mock) == 1
+    url = prefix(novel) + "/serial"
+    assert client.get(url).json()["spend"]["needs_confirmation"]
+    resume(client, job, accept_unpriced=True)
+    assert drain(client, job)["status"] == "paused" and len(mock) == 2
+    detail = client.get(url).json()
+    assert detail["spend"] == {"estimated": .0006, "unpriced": 1, "needs_confirmation": True}
+    assert "_usage_id" not in detail["job"]["result"]
+    assert client.post(f"/api/jobs/{job['id']}/resume", json=resume_body(client, job)).status_code == 409
+    resume(client, job, accept_unpriced=True)
+    assert drain(client, job)["status"] == "succeeded"
+    assert client.get(url).json()["spend"]["needs_confirmation"] is False
+
+
+@pytest.mark.parametrize("content", [" " * 5 + "\n\t", "空", "旧" * 24001], ids=["whitespace", "too-short", "too-long"])
+def test_unavailable_prior_notes_require_precise_consent_without_changing_text(client, novel, mock, content):
+    path = prefix(novel)
+    first = start(client, novel, total_words=2000)
+    assert drain(client, first)["status"] == "succeeded"
+    first_chapter = client.get(path + "/chapters").json()[0]
+    saved = client.patch("/api/chapters/" + first_chapter["id"], json={"revision": 1, "content": content})
+    assert saved.status_code == 200
+    detail = client.get(path + "/serial").json()
+    assert detail["unavailable_notes"] == [1] and detail["stale_notes"] == 2
+    for skip in ([], [2], [1, 2]):
+        refused = client.post(path + "/serial", json={"idempotency_key": "next", "skip_notes": skip})
+        assert refused.status_code == 409
+    before = len(mock)
+    second = start(client, novel, idempotency_key="next", total_words=2000, max_calls=1, skip_notes=[1])
+    assert drain(client, second)["status"] == "paused"
+    assert mock[before][1]["number"] == 2
+    thread = mock[before][1]["active_threads"][0]
+    assert thread["allowed_events"] == ["planted"] and "payoff" not in thread
+    assert client.get(path + "/serial").json()["skips_confirmed"]
+    resume(client, second)
+    assert drain(client, second)["status"] == "succeeded"
+    detail = client.get(path + "/serial").json()
+    assert detail["unavailable_notes"] == [1] and detail["stale_notes"] == 1
+    assert not detail["skips_confirmed"]
+    assert client.get(path + "/chapters").json()[0]["content"] == content
+    with Session() as db:
+        assert db.scalar(select(SerialNote).where(SerialNote.chapter_id == first_chapter["id"])).stale
+        assert latest_states(db, novel["id"], 2, ["秋澜"]) == []
+
+
+def test_resuming_after_edit_accepts_5500_word_final_chapter(client, novel, mock):
+    path = prefix(novel)
+    first = start(client, novel, total_words=10000, target_words=5000, pause_after=1)
+    assert drain(client, first)["status"] == "paused"
+    row = client.get(path + "/chapters").json()[0]
+    saved = client.patch("/api/chapters/" + row["id"], json={"revision": 1, "content": row["content"][:4500]})
+    assert saved.status_code == 200
+    resume(client, first, refresh_context=True)
+    final = drain(client, first)
+    assert final["status"] == "succeeded"
+    assert final["result"]["words"] == 10000
+    assert final["result"]["last_length"]["target_words"] == 10000 - count_body_words(saved.json()["content"])

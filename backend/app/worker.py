@@ -106,10 +106,11 @@ def template_instruction(job):
     return ("作者选择的创作模板：\n" + snapshot["rendered"] + "\n以下为服务端任务及输出契约：\n") if snapshot else ""
 
 
-def write_chapter(job, ctx, number, *, target=None, staged=None, reserve=None, on_scene=None, finale=False):
+def write_chapter(job, ctx, number, *, target=None, staged=None, reserve=None, on_scene=None, finale=False,
+                  minimum_words=0):
     target = target if target is not None else job.payload.get("target_words", 2000)
     staged = staged or {}
-    minimum, maximum = word_bounds(target)
+    minimum, maximum = word_bounds(target, minimum_words=minimum_words)
     count = scene_count(target)
     budgets, scenes = list(staged.get("budgets", [])), list(staged.get("scenes", []))
     title = staged.get("title", "")
@@ -123,6 +124,8 @@ def write_chapter(job, ctx, number, *, target=None, staged=None, reserve=None, o
     scene_contract = (f"全章计划 {count} 个连续叙事分节，编号为 1–{count}。"
                       "分节可以在同一场景继续，不强迫转场；按时间顺序自然衔接，不重复、不概述代替正文。"
                       "分节预算只用于规划，最终只以全章总字数验收。正文不含分节标签、标题、提纲、审稿说明或自报字数。")
+    if minimum_words and minimum == minimum_words:
+        length_contract += f"为达到全书总字数，本章至少写满 {minimum_words} 字，审稿务必核对差额。"
     # Exactly one bounded generation per section; no recursive expansion or
     # intermediate Chapter writes. Even an oversized draft gets its closing part.
     for index in range(len(scenes) + 1, count + 1):
@@ -233,7 +236,7 @@ def write_chapter(job, ctx, number, *, target=None, staged=None, reserve=None, o
     final_scene_words = [count_body_words(scene) for scene in scenes]
     print("Chapter length metadata: " + dump({"phase": "final", "target_words": target,
           "actual_words": count_body_words(content), "scene_words": final_scene_words}), flush=True)
-    final_words = require_word_range(content, target)
+    final_words = require_word_range(content, target, minimum_words=minimum_words)
     length = {"target_words": target, "min_words": minimum, "max_words": maximum,
               "draft_words": draft_words, "final_words": final_words, "review_revised": review_revised,
               "counting_method": COUNTING_METHOD, "scene_budgets": budgets,

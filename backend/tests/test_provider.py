@@ -287,3 +287,28 @@ def test_provider_csrf_check_applies_to_main_app(connection, private_dir):
     })
     assert response.status_code == 403
     assert BEARER not in response.text and not private_dir.exists()
+
+
+def test_preview_models_never_saves_or_reuses_supplier_credentials(connection, private_dir, monkeypatch):
+    calls = []
+    def read(url, **kwargs):
+        assert kwargs["headers"]["Authorization"] == "Bearer " + BEARER
+        assert not kwargs["trust_env"] and not kwargs["follow_redirects"]
+        calls.append(url)
+        rows = [{"id": item} for item in ["writer", "writer", "novel-v1", "bad id", "leak" + BEARER, "a" * 161]]
+        return httpx.Response(200, json={"data": rows}, request=httpx.Request("GET", url))
+    monkeypatch.setattr(gateway, "bounded_get", read)
+    data = {"base_url": OPENAI, "api_key": BEARER}
+    with TestClient(app, base_url="https://testserver") as other:
+        assert other.post("/api/provider/models", json=data).status_code == 401
+    for invalid in ({"base_url": "http://offsite.invalid/v1"}, {"model": "do-not-accept"}):
+        response = connection.post("/api/provider/models", json={**data, **invalid})
+        assert response.status_code == 422 and BEARER not in response.text and not calls
+    response = connection.post("/api/provider/models", json=data)
+    assert response.status_code == 200 and response.json()["models"] == ["novel-v1", "writer"]
+    assert not private_dir.exists() and BEARER not in response.text
+    assert save(connection).status_code == 200
+    prior = private_dir.read_bytes()
+    blocked = connection.post("/api/provider/models", json={**data, "base_url": DEEPSEEK})
+    assert blocked.status_code == 422 and BEARER not in blocked.text
+    assert calls == [OPENAI + "/models"] and private_dir.read_bytes() == prior

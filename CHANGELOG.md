@@ -250,3 +250,13 @@
 - 浏览器从第 500 章复制结果和标题正文一致，两句话创建的试写 2,000 字后暂停。手机端发现新建窗口右侧截断，修复样式、弹窗可滚动与书架溢出。补充通过已有 SSH 打开本机地址、一次性 60 秒登录和无密钥检查。自动审批拒绝早期隐藏后台的 PowerShell 启动器方案，改为用户主动打开的前台 Python 入口。相关文件为 App、SerialStudio、styles、launch、main、compose.private、scripts/open_workspace.py。
 - 只读 /root/serial_release_review 复核建议已在本轮处理。compose.verify 屏蔽凭据文件及挂载，模拟 API/Worker 仅接入内部网络。gateway 对模型请求限制总时长与体积。serial_api、serial_worker 处理跨轮改稿失效笔记与按原轮次重放伏笔，新增按已记录估算金额暂停、缺失用量确认、历史副本分页。补充 scripts/verify_serial_live.py 和 backend/tests 的网关、登录、跨轮、费用与分页回归。
 - 本机后端先全量 188 通过、1 跳过、1 警告，随后费用与副本分页等相关 24 项通过，前端 19 项和生产构建通过。待完整复测、新构建在 152 验收、正式私有实例和桌面入口实测。记录时本地待提交，无远端推送或外部镜像发布。
+
+
+## AINOVEL-SERIAL-20261228-03
+
+- 时间 2026-12-28T17:20:20.629058+08:00 Asia/Shanghai，Codex /root。
+- 关联 02 和本地 5b68523。该版在 152 的隔离项目再次完成模拟 500 章 1,000,223 字、13 卷、65 个副本、500 条笔记和 2,566 次请求，82.5 秒，TXT 摘要与首轮相同。PostgreSQL 并发和租约专项、保留未完成分节跨版本恢复、过时续写请求拒绝、改稿与旧版本、估算暂停线及调高后续跑均通过。浏览器核对桌面与窄屏、创作试写、历史副本及复制，原规划复制在限制剪贴板时需手动。该版全量后端 191 通过、1 跳过，前端 19 通过及构建通过。
+- 152 的正式独立实例 /opt/ainovel-serial 启动 5b68523，5 容器，仅监听 127.0.0.1:18110。与验证镜像 ID 一致，正式库导入 43 组私有提示词，复检共 50 个模板和 5 项独立 Skill。Windows 桌面前台快捷方式及 scripts/open_workspace.py --check-only 验证通过，未写明文密码。正式库无测试书、无模型密钥，未使用外部模型。188 和历史服务未动。
+- 修正 backend/app/length、worker、serial_plan、serial_worker、serial_api 的收官字数和人工改稿容量，整除时不再人为增补末章，最终正文不得短于目标。针对只读复核反馈，gateway 按调用预分配用量 ID 并逐次检查账单，迟到回执不能抵消新缺失。过短或过长的失效笔记经作者准确选择后跳过，保留原稿。前文失去埋线证据时收回回收提示并约束允许事件。provider 新增手动预览候选模型，临时密钥不落盘，限制接口及跨域复用。
+- App、ModelProvider、SerialStudio、PromptSource、copyText 支持保存前读模型、当前轮次的账单和笔记确认、复制所选副本及剪贴板降级。测试及验收涉及 backend/tests/test_provider.py、test_serial.py 与 scripts/serial_fixture.py、verify_serial_live.py、verify_provider_fixture.py。首次新增测试因 Windows 测试名过长和模拟模型错误回收而失败，修正后专项 62 通过，全量 199 通过、1 跳过、1 警告，前端 19 通过、生产构建通过。独立只读复核无发布阻断，并采用对账勾选与当前进度绑定的建议。
+- 写入时新改动待提交并在 152 隔离重建、实测、更新私有实例。未推送 Gitee 或 GitHub，未对外发布镜像。按用户选择仅模拟验收，模型网络、真实写作和实际费率由用户另行验证。

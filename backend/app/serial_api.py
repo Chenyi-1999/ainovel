@@ -30,6 +30,7 @@ class SerialInput(BaseModel):
     pause_after: Literal[-1, 0, 1] = 1
     max_calls: int = Field(default=50, ge=1, le=50000)
     cost_limit: float | None = Field(default=None, gt=0, le=10000000, allow_inf_nan=False)
+    skip_notes: list[int] = Field(default_factory=list, max_length=10000)
     prompt_template_id: str | None = Field(default=None, max_length=36)
     idempotency_key: str = Field(min_length=1, max_length=150)
 
@@ -39,6 +40,7 @@ class ResumeInput(BaseModel):
     max_calls: int = Field(ge=1, le=50000)
     pause_after: Literal[0, 1] = 1
     refresh_context: bool = False
+    skip_notes: list[int] = Field(default_factory=list, max_length=10000)
     cost_limit: float | None = Field(default=None, gt=0, le=10000000, allow_inf_nan=False)
     accept_unpriced: bool = False
     expected_updated_at: str = Field(min_length=1, max_length=64)
@@ -48,7 +50,8 @@ def serial_public(job):
     data = serialize(job)
     if job.kind == "serial":
         data["payload"] = {key: value for key, value in job.payload.items()
-                           if key not in ("prompt_snapshot", "instructions", "idempotency_key")}
+                           if key not in ("prompt_snapshot", "instructions", "idempotency_key", "skip_notes")}
+        data["result"] = {key: value for key, value in job.result.items() if not key.startswith("_")}
         data.pop("owner_token", None)
         data.pop("request_fingerprint", None)
     return data
@@ -75,8 +78,18 @@ def job_spend(db, job):
     amount, priced = db.execute(select(func.sum(Usage.estimated_cost),
         func.sum(case((valid, 1), else_=0))).where(
         Usage.novel_id == job.novel_id, Usage.job_id == job.id)).one()
-    return {"estimated": round(amount or 0, 9),
-            "unpriced": max(0, job.result["calls_used"] - (priced or 0))}
+    used = job.result["calls_used"]
+    missing = max(0, used - (priced or 0))
+    reviewed = job.result.get("_cost_checked_through", 0)
+    needs_confirmation = missing > 0 and used > reviewed
+    # Each capped reservation checks every previous attempt. Only the next one
+    # may be outstanding. A late receipt for an older attempt cannot cover it.
+    if needs_confirmation and used == reviewed + 1 and job.result.get("_usage_id"):
+        needs_confirmation = not db.scalar(select(Usage.id).where(
+            Usage.id == job.result["_usage_id"], Usage.novel_id == job.novel_id,
+            Usage.job_id == job.id, valid))
+    return {"estimated": round(amount or 0, 9), "unpriced": missing,
+            "needs_confirmation": needs_confirmation}
 
 
 def check_cost_prices(limit):
@@ -105,6 +118,8 @@ def start(novel_id: str, body: SerialInput, db=Depends(database)):
     spec = body.model_dump(exclude={"idempotency_key"})
     if body.cost_limit is None:
         spec.pop("cost_limit", None)  # preserve keys from the first schema-3 release
+    if not body.skip_notes:
+        spec.pop("skip_notes")
     fingerprint_value = fingerprint({"kind": "serial", **spec})
     duplicate = db.scalar(select(Job).where(Job.novel_id == novel_id,
                                             Job.idempotency_key == body.idempotency_key))
@@ -121,6 +136,7 @@ def start(novel_id: str, body: SerialInput, db=Depends(database)):
         raise HTTPException(422, "单轮最多 2000 章，请提高每章字数或缩短本轮目标")
     checked_key()
     check_cost_prices(body.cost_limit)
+    check_skipped_notes(db, novel_id, body.skip_notes)
     prepare_prior_threads(db, novel_id)
     payload = spec
     snapshot = selected_snapshot(db, body.prompt_template_id, book, "write", body.instructions)
@@ -188,6 +204,23 @@ def stale_count(db, novel_id):
         SerialNote.novel_id == novel_id, SerialNote.stale.is_(True)))
 
 
+def unavailable_notes(db, novel_id):
+    """Only inspect edited sources. Original machine drafts already have valid quotations."""
+    query = select(SerialNote.number, case((func.length(Chapter.content) > 24000, None),
+                   else_=Chapter.content)).join(Chapter, Chapter.id == SerialNote.chapter_id).where(
+        SerialNote.novel_id == novel_id, SerialNote.stale.is_(True),
+        SerialNote.source_revision != Chapter.revision).order_by(SerialNote.number)
+    return [number for number, body in db.execute(query.execution_options(yield_per=32))
+            if body is None or len(body.strip()) < 4]
+
+
+def check_skipped_notes(db, novel_id, requested):
+    unavailable = unavailable_notes(db, novel_id)
+    if requested != unavailable:
+        raise HTTPException(409, "无法自动更新的笔记有变化。请整理原文，或刷新后确认跳过指定章节的机器笔记")
+    return unavailable
+
+
 def prepare_prior_threads(db, novel_id, exclude=None):
     """Replay only valid events for each affected round. Thread IDs are scoped to one round."""
     affected = select(SerialNote.job_id).where(SerialNote.novel_id == novel_id, SerialNote.stale.is_(True))
@@ -228,13 +261,15 @@ def refresh_progress(db, job, run, book):
         if row.stale or row.source_revision != row.revision:
             content = db.scalar(select(Chapter.content).where(Chapter.novel_id == job.novel_id,
                                                                Chapter.number == row.number))
-            if not content or not content.strip() or len(content) > 24000:
-                raise HTTPException(409, f"第 {row.number} 章为空或超过 24000 字，请整理后再继续")
+            # Start/resume already verified explicit exclusions under the book lock.
+            # Even excluded chapters are author text and count towards the target.
             words += count_body_words(content)
         else:
             words += row.words
             threads = advance_threads(threads, row.events, row.number)
-    if job.payload["total_words"] - words > 5400 * (job.count - job.current):
+    remaining = job.count - job.current
+    capacity = 5400 * (remaining - 1) + 6000 if remaining > 0 else 0
+    if job.payload["total_words"] - words > capacity:
         raise HTTPException(409, "改稿后剩余章节无法保证目标总字数，请结束本轮后重新规划剩余篇幅")
     run.threads = threads
     job.result = {**job.result, "words": words, "last_length": None, "phase": "刷新创作资料",
@@ -258,12 +293,17 @@ def resume(job_id: str, body: ResumeInput, db=Depends(database)):
         spend = job_spend(db, job)
         if spend["estimated"] >= cost_limit:
             raise HTTPException(409, "已达到估算金额暂停线，请核对账单后调高金额")
-        if spend["unpriced"] > job.payload.get("accepted_unpriced", 0) and not body.accept_unpriced:
+        if spend["needs_confirmation"] and not body.accept_unpriced:
             raise HTTPException(409, "有无法估价的调用，请先核对账单并确认后继续")
-        job.payload = {**job.payload, "cost_limit": cost_limit, "accepted_unpriced": spend["unpriced"]}
+        job.payload = {**job.payload, "cost_limit": cost_limit}
+        job.result = {**job.result, "_cost_checked_through": job.result["calls_used"]}
     if not topology_matches(db, job):
         raise HTTPException(409, "本轮之外新增了章节，请结束本轮，按当前正文重新规划续篇")
-    if book.context_revision != run.context_revision:
+    changed = book.context_revision != run.context_revision
+    requested = body.skip_notes if changed else body.skip_notes or job.payload.get("skip_notes", [])
+    skipped = check_skipped_notes(db, book.id, requested)
+    job.payload = {**job.payload, "skip_notes": skipped}
+    if changed:
         if not body.refresh_context:
             raise HTTPException(409, "暂停期间正文或设定有变更，请确认刷新资料后继续")
         refresh_progress(db, job, run, book)
@@ -280,8 +320,10 @@ def progress(novel_id: str, before: int | None = Query(None, ge=1), db=Depends(d
     book = get_or_404(db, Novel, novel_id)
     job = latest(db, novel_id)
     stale_notes = stale_count(db, novel_id)
+    unavailable = unavailable_notes(db, novel_id) if stale_notes else []
     if not job:
-        return {"job": None, "plan": None, "arc": None, "arcs": [], "notes": [], "threads": [], "changed": False, "stale_notes": stale_notes}
+        return {"job": None, "plan": None, "arc": None, "arcs": [], "notes": [], "threads": [], "changed": False,
+                "stale_notes": stale_notes, "unavailable_notes": unavailable, "skips_confirmed": False}
     run = db.get(SerialRun, job.id)
     stmt = select(SerialNote).where(SerialNote.job_id == job.id)
     if before:
@@ -292,6 +334,8 @@ def progress(novel_id: str, before: int | None = Query(None, ge=1), db=Depends(d
     changed = book.context_revision != run.context_revision or not topology_matches(db, job)
     return {"job": serial_public(job), "plan": run.plan or None, "arc": arcs[0] if arcs else None,
             "arcs": arcs, "changed": changed, "stale_notes": stale_notes, "spend": job_spend(db, job),
+            "unavailable_notes": unavailable, "skips_confirmed": not changed and job.status in RESUMABLE
+            and job.payload.get("skip_notes", []) == unavailable,
             "threads": new_threads(run.plan) if changed else run.threads,
             "notes": [{k: v for k, v in serialize(note).items() if k != "digest"} for note in notes]}
 

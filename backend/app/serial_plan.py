@@ -120,11 +120,15 @@ def validate(schema, value, name):
         raise ValueError(f"模型返回的{name}字段或长度不合要求，请检查模型的结构化输出能力") from None
 
 
+def chapter_minimum(goal, actual, remaining):
+    """Reserve at most 5,400 required words for each chapter after this one."""
+    return max(0, goal - actual - 5400 * (remaining - 1))
+
+
 def chapter_target(goal, actual, remaining):
-    """Guarantee the remaining lower bounds can cover the goal, even at -10%."""
-    shortfall = max(0, goal - actual)
-    floor_needed = max(0, shortfall - 5400 * (remaining - 1))
-    return min(6000, max(300, math.ceil(shortfall / remaining), (floor_needed * 10 + 8) // 9))
+    """Aim at the shortfall itself. The lower bound closes any remaining gap."""
+    floor = chapter_minimum(goal, actual, remaining)
+    return min(6000, max(300, math.ceil((goal - actual) / remaining), floor))
 
 
 def volume_ranges(start, count):
@@ -169,6 +173,15 @@ def new_threads(plan):
     return [{**item, "status": "planned"} for item in plan.get("threads", [])]
 
 
+def allowed_events(thread, number):
+    """Use the very same transitions for instructions and server validation."""
+    if number < thread["plant"] or thread["status"] == "resolved":
+        return []
+    if thread["status"] == "planned":
+        return ["planted", "resolved"] if thread["plant"] == thread["due"] == number else ["planted"]
+    return ["advanced", "resolved"] if number >= thread["due"] else ["advanced"]
+
+
 def advance_threads(threads, events, number):
     # State changes are suggestions with source quotes, never author confirmations.
     mapping = {item["id"]: item.copy() for item in threads}
@@ -176,14 +189,10 @@ def advance_threads(threads, events, number):
         thread = mapping.get(event["id"])
         if thread is None:
             raise ValueError("伏笔编号不在当前规划中")
-        current, proposed = thread["status"], event["status"]
+        proposed = event["status"]
         if number < thread["plant"] or proposed == "resolved" and number < thread["due"]:
             raise ValueError("伏笔尚未到达计划埋设或回收章节")
-        legal = {"planned": {"planted"}, "planted": {"advanced", "resolved"},
-                 "advanced": {"advanced", "resolved"}, "resolved": set()}
-        if current == "planned" and thread["plant"] == thread["due"] == number:
-            legal["planned"].add("resolved")
-        if proposed not in legal[current]:
+        if proposed not in allowed_events(thread, number):
             raise ValueError("伏笔状态顺序不正确，不能在埋设之前回收，或重复回收")
         thread.update(status=proposed, last_number=number, quote=event["quote"])
     return list(mapping.values())
@@ -270,7 +279,7 @@ ARC_GUIDE = """规划当前连续章节的小篇章或副本。紧接已经发�
 "outcome":"阶段性后果","chapters":[{"number":1,"title":"标题","beat":"事件→选择→后果","ending":"此章结尾处理"}]}"""
 
 NOTE_GUIDE = """阅读这章最终正文，写用于下一章衔接的机器笔记。以正文为准，不把计划、臆测、未来或作者秘密当作已经发生的事实。
-只列本章真正变化的人物或物品状态。对照当前伏笔表，不得捏造编号、引文或为了进度谎报回收。
+只列本章真正变化的人物或物品状态。事件状态只能从该条 allowed_events 中选，缺少对应线索时省略该事件。对照当前伏笔表，不得捏造编号、引文或为了进度谎报回收。
 planned 只能到 planted，已 planted/advanced 才能 advanced 或 resolved；计划同章埋设并回收才可直接 resolved。
 不得在计划埋设章前登记，或早于回收章登记 resolved。已回收不再登记。每个编号和人物至多一条，没证据就给空数组。每条 quote 必须逐字复制本章正文的连续4至180字，保留原标点，不能用省略号代替。
 摘要、状态各≤500字，人名≤120字，最多8个人物，20个事件。若 close_arc=true，在 milestone 中写不超过600字的本段已发生结果、人物去向和待处理代价，其他时候给空字符串。

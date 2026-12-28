@@ -1,3 +1,4 @@
+import { copyToClipboard } from "./copyText";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   BookOpen,
@@ -677,33 +678,14 @@ function App() {
   const copyText = async () => {
     const text = chapterCopyText();
     const request = chapterRequest.current;
-    try {
-      await navigator.clipboard.writeText(text);
-      if (chapterRequest.current !== request) return;
+    const copied = await copyToClipboard(text, () => chapterRequest.current === request);
+    if (chapterRequest.current !== request) return;
+    if (copied) {
       setCopyFallback("");
       setNotice("正文已复制，可以粘贴到发布平台。");
-    } catch {
-      if (chapterRequest.current !== request) return;
-      const area = document.createElement("textarea");
-      area.value = text;
-      area.style.position = "fixed";
-      area.style.opacity = "0";
-      area.style.pointerEvents = "none";
-      document.body.appendChild(area);
-      area.focus();
-      area.select();
-      let copied = false;
-      try {
-        copied = document.execCommand("copy");
-      } catch {}
-      area.remove();
-      if (copied) {
-        setCopyFallback("");
-        setNotice("正文已复制，可以粘贴到发布平台。");
-      } else {
-        showManualCopy(text);
-        setNotice("浏览器未允许自动复制，请从下方框中手动复制。");
-      }
+    } else {
+      showManualCopy(text);
+      setNotice("浏览器未允许自动复制，请从下方框中手动复制。");
     }
   };
   const loadVersions = async () => {

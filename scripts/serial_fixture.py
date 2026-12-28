@@ -42,12 +42,12 @@ def object_for(data):
         quote = body[:min(len(body), 19)]
         events = []
         for t in data["active_threads"]:
-            if n == t["due"]:
+            if n == t["due"] and "resolved" in t["allowed_events"]:
                 events.append({"id": t["id"], "status": "resolved", "quote": body[-15:]})
             elif n == t["plant"]:
                 clue = "铜钥匙上刻着一道潮痕。"
                 events.append({"id": t["id"], "status": "planted", "quote": clue if clue in body else quote})
-            elif n == t["plant"] + 2:
+            elif n == t["plant"] + 2 and "advanced" in t["allowed_events"]:
                 events.append({"id": t["id"], "status": "advanced", "quote": quote})
         states = [{"name": "沈遥", "state": f"已完成第{n}次测量", "quote": quote}]
         if n == 1 and "秋澜为救水手失去了右手。" in body:

@@ -127,7 +127,13 @@ def main():
         assert not note["stale"] and note["chapter_id"] == ch["id"]
         assert note["words"] == chars(ch["content"]) and note["quote"] in ch["content"]
         assert all(item["quote"] in ch["content"] for item in [*note["states"], *note["events"]])
-    words = sum(chars(ch["content"]) for ch in chapters)
+    actual_lengths = [chars(ch["content"]) for ch in chapters]
+    words = sum(actual_lengths)
+    # This fixture follows each assigned section length exactly. A regular
+    # million-word run must no longer pad the last chapter to absorb tolerance.
+    if state["total"] % state["target"] == 0:
+        assert all(length == state["target"] for length in actual_lengths)
+    assert not any(k.startswith("_") for k in job["result"])
     assert words == job["result"]["words"] and words >= state["total"]
     assert get("/chapters/" + directory[-1]["id"])["content"] == chapters[-1]["content"]
     txt = checked(c, "GET", base + path + "/export").content.decode("utf-8")
@@ -139,6 +145,7 @@ def main():
     usage = get(path + "/usage")
     assert usage["requests"] == job["result"]["calls_used"]
     print(json.dumps({"passed": True, "simulation": True, "chapters": len(chapters), "actual_words": words,
+                      "shortest": min(actual_lengths), "longest": max(actual_lengths),
                       "volume_count": len(progress["plan"]["volumes"]), "notes": len(notes), "arcs": len(arcs),
                       "milestones": sum(bool(note["milestone"]) for note in notes),
                       "requests": usage["requests"], "directory_bytes": len(directory_response.content),

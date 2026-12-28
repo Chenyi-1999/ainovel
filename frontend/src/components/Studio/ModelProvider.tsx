@@ -35,7 +35,8 @@ export default function ModelProvider({ api, locked, onConfigured }: Props) {
   const [error, setError] = useState("");
   const [test, setTest] = useState<TestResult>();
   const [notice, setNotice] = useState("");
-  const [busy, setBusy] = useState<"save" | "test" | "">("");
+  const [busy, setBusy] = useState<"save" | "test" | "models" | "">("");
+  const [available, setAvailable] = useState<string[]>([]);
   const operation = useRef(false);
 
   const applyProvider = useCallback((next: Provider) => {
@@ -61,6 +62,32 @@ export default function ModelProvider({ api, locked, onConfigured }: Props) {
   const changing = !!provider?.configured && (baseUrl !== provider.base_url || model.trim() !== provider.model);
   const checkedModel = model.trim();
 
+  const readModels = async () => {
+    if (!editable || operation.current || locked || !secret.trim() || !provider?.allowed_urls.includes(baseUrl)) return;
+    operation.current = true;
+    setBusy("models");
+    setNotice("");
+    setError("");
+    setTest(undefined);
+    setAvailable([]);
+    try {
+      const result = await api<{ models: string[] }>("/provider/models", {
+        method: "POST", body: JSON.stringify({ base_url: baseUrl, api_key: secret.trim() }),
+      });
+      setAvailable(result.models);
+      if (result.models.length) {
+        setNotice("已读取 " + result.models.length + " 个候选模型。请选择支持文本生成的模型，保存后可测试权限。");
+      } else {
+        setNotice("接口未返回可用目录，请手动输入模型名称。");
+      }
+    } catch {
+      setError("读取目录失败。请核对接口和新密钥，或手动输入已开通的模型名称。");
+    } finally {
+      operation.current = false;
+      setBusy("");
+    }
+  };
+
   const save = async (event: React.FormEvent) => {
     event.preventDefault();
     if (operation.current || !editable || locked || !provider?.allowed_urls.includes(baseUrl) || !checkedModel || !secret.trim()) return;
@@ -72,6 +99,7 @@ export default function ModelProvider({ api, locked, onConfigured }: Props) {
     setTest(undefined);
     const body = JSON.stringify({ base_url: baseUrl, model: checkedModel, api_key: secret.trim() });
     setSecret("");
+    setAvailable([]);
     try {
       const next = await api<Provider>("/provider", { method: "PUT", body });
       applyProvider(next);
@@ -137,19 +165,36 @@ export default function ModelProvider({ api, locked, onConfigured }: Props) {
         <label>接口地址<select value={baseUrl} onChange={e => {
           setBaseUrl(e.target.value);
           setSecret("");
+          setAvailable([]);
+          setNotice("");
+          setError("");
           setModel(e.target.value === provider.base_url ? provider.model : "");
           setTest(undefined);
         }} required disabled={!!busy || locked}>
           {provider.allowed_urls.map(url => <option key={url} value={url}>{url}</option>)}
         </select></label>
         <label>默认模型<input value={model} onChange={e => setModel(e.target.value)}
-          placeholder="输入已开通的模型名称" maxLength={160} required disabled={!!busy || locked} /></label>
+          placeholder="填写模型名，或在下方读取目录" maxLength={160} required disabled={!!busy || locked} /></label>
       </div>
       <label>{provider.configured ? "新的 API 密钥" : "API 密钥"}
         <input type="password" autoComplete="new-password" spellCheck={false} maxLength={1024}
-          value={secret} onChange={e => setSecret(e.target.value)}
+          value={secret} onChange={e => { setSecret(e.target.value); setAvailable([]); setNotice(""); }}
           placeholder={provider.configured ? "替换或切换接口时填写" : "仅保存到服务端"} required disabled={!!busy || locked} />
       </label>
+      <div className="studio-actions">
+        <button type="button" className="button soft small" onClick={() => void readModels()}
+          disabled={!!busy || locked || !secret.trim()}>
+          <RefreshCw size={15} /> {busy === "models" ? "正在读取…" : "读取可选模型"}
+        </button>
+        <span className="serial-subtle">仅用本次填写的密钥向所选接口查询目录，查询不会保存设置或发送正文。</span>
+      </div>
+      {!!available.length && <label>候选模型
+        <select value={available.includes(model) ? model : ""} disabled={!!busy || locked}
+          onChange={e => { setModel(e.target.value); setTest(undefined); }}>
+          <option value="">选择一个文本模型，或在上方手动输入</option>
+          {available.map(id => <option key={id} value={id}>{id}</option>)}
+        </select>
+      </label>}
       <div className="studio-actions">
         <button className="button primary" type="submit" disabled={!!busy || locked || !secret.trim() || !checkedModel}>
           <Save size={15} /> {busy === "save" ? "正在保存…" : "保存接口与密钥"}

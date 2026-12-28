@@ -261,9 +261,13 @@ def bounded_post(url, **kwargs):
     return asyncio.run(_bounded_request("POST", url, **kwargs))
 
 
-def discover_models():
-    selected = credential()
-    config = settings(selected)
+def discover_models(selected=None):
+    # Preview never inherits overrides for a saved supplier or writes the credential.
+    if selected is None:
+        selected = credential()
+        config = settings(selected)
+    else:
+        config = {"base_url": selected.base_url, "transport": "http"}
     if config["transport"] == "claude_cli":
         configured = [config[role] for role in ROLE_FIELDS]
         declared = os.getenv("CLAUDE_AVAILABLE_MODELS", "").split(",")
@@ -273,9 +277,9 @@ def discover_models():
                              follow_redirects=False, trust_env=selected.source != "file")
         response.raise_for_status()
         data = response.json()
-        return sorted({row["id"][:160] for row in data.get("data", [])
-                       if isinstance(row, dict) and isinstance(row.get("id"), str)
-                       and row["id"] and not contains_key(row["id"], selected)
+        return sorted({row["id"] for row in data.get("data", [])
+                       if isinstance(row, dict) and valid_visible_ascii(row.get("id"), 160)
+                       and not contains_key(row["id"], selected)
                        and row.get("status") not in ("Shutdown", "Retiring")
                        and (urlsplit(config["base_url"]).hostname != "ark.cn-beijing.volces.com"
                             or "TextGeneration" in (row.get("task_type") or []))})
@@ -344,6 +348,13 @@ def probe(config, selected):
 
 
 _step_provider = ContextVar("step_provider", default=None)
+_reserved_usage = ContextVar("reserved_usage", default=None)
+
+
+def bind_usage(job_id, usage_id):
+    """Associate only this worker step with the exact pre-reserved request."""
+    if _step_provider.get() is not None:
+        _reserved_usage.set((job_id, usage_id))
 
 
 @contextmanager
@@ -351,9 +362,11 @@ def fixed_provider():
     """Read before the worker's ownership check. Never persist or log this value."""
     selected = credential()
     marker = _step_provider.set((selected, settings(selected)))
+    usage_marker = _reserved_usage.set(None)
     try:
         yield
     finally:
+        _reserved_usage.reset(usage_marker)
         _step_provider.reset(marker)
 
 
@@ -397,8 +410,10 @@ def complete_cli(novel_id, job_id, purpose, prompt, system, max_tokens, config, 
 def record_usage(novel_id, job_id, purpose, model, config, input_tokens, output_tokens):
     # Malformed provider counters must never leak response data in errors.
     input_tokens, output_tokens = token_count(input_tokens), token_count(output_tokens)
+    reserved = _reserved_usage.get()
+    usage_id = reserved[1] if reserved and reserved[0] == job_id else None
     with Session() as db:
-        db.add(Usage(novel_id=novel_id, job_id=job_id, model=model, purpose=purpose,
+        db.add(Usage(id=usage_id, novel_id=novel_id, job_id=job_id, model=model, purpose=purpose,
                      input_tokens=input_tokens, output_tokens=output_tokens,
                      estimated_cost=(input_tokens * config["input_price_per_million"] +
                                      output_tokens * config["output_price_per_million"]) / 1_000_000))
