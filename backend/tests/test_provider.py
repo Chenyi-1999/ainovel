@@ -71,7 +71,7 @@ def test_secure_config_roundtrip_and_snapshot(client, connection, private_dir, n
         requests.append((url, kwargs))
         return upstream("正文")(url, **kwargs)
 
-    monkeypatch.setattr(gateway.httpx, "post", sent)
+    monkeypatch.setattr(gateway, "bounded_post", sent)
     assert gateway.complete(novel["id"], None, "outline", "大纲", "小说作者") == "正文"
     url, options = requests[0]
     assert url == OPENAI + "/chat/completions"
@@ -220,7 +220,7 @@ def test_explicit_probe_once_and_without_novel_content(connection, monkeypatch, 
         requests.append((url, options))
         return upstream("OK")(url, **options)
 
-    monkeypatch.setattr(gateway.httpx, "post", send)
+    monkeypatch.setattr(gateway, "bounded_post", send)
     assert save(connection).status_code == 200
     assert requests == []
     response = connection.post("/api/provider/test")
@@ -255,7 +255,7 @@ def test_probe_return_and_redirect_do_not_leak_upstream(connection, monkeypatch,
         response.headers["Location"] = "https://evil.invalid/" + BEARER
         return response
 
-    monkeypatch.setattr(gateway.httpx, "post", send)
+    monkeypatch.setattr(gateway, "bounded_post", send)
     response = connection.post("/api/provider/test")
     assert not response.json()["ok"]
     assert BEARER not in response.text and "evil.invalid" not in response.text

@@ -175,7 +175,7 @@ def test_cli_timeout_bound_keeps_two_calls_within_worker_lease(client, novel, fa
 def test_cli_models_are_configured_and_transport_read_only(client, fake_cli, monkeypatch):
     fake_cli()
     monkeypatch.setenv("CLAUDE_AVAILABLE_MODELS", "glm-5.3,deepseek-v4-flash")
-    monkeypatch.setattr(gateway.httpx, "get", lambda *a, **k: pytest.fail("CLI must not discover models over HTTP"))
+    monkeypatch.setattr(gateway, "bounded_get", lambda *a, **k: pytest.fail("CLI must not discover models over HTTP"))
     models = client.get("/api/models").json()
     assert models == {"models": ["deepseek-v4-flash", "glm-5.3"], "source": "configured"}
     assert client.get("/api/settings").json()["transport"] == "claude_cli"
@@ -204,7 +204,7 @@ def test_http_default_transport_and_shared_usage(client, novel, monkeypatch):
         return httpx.Response(200, json={"choices": [{"message": {"content": "正文"}, "finish_reason": "stop"}],
                                          "usage": {"prompt_tokens": "bad-counter", "completion_tokens": 9}},
                               request=httpx.Request("POST", url))
-    monkeypatch.setattr(gateway.httpx, "post", response)
+    monkeypatch.setattr(gateway, "bounded_post", response)
     assert gateway.complete(novel["id"], job(client, novel), "outline", "要求", "作者") == "正文"
     assert captured[0]["headers"]["Authorization"] == "Bearer test-secret-not-real"
     usage = client.get(f"/api/novels/{novel['id']}/usage").json()

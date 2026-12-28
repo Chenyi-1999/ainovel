@@ -1,4 +1,5 @@
 """HTTP and CLI model gateway. Public settings never include credentials."""
+import asyncio
 import json
 import os
 import stat
@@ -227,6 +228,39 @@ def headers(config, selected=None):
     return {"Authorization": f"Bearer {selected.api_key}", "Content-Type": "application/json"}
 
 
+MAX_HTTP_RESPONSE = 2 * 1024 * 1024
+
+
+async def _bounded_request(method, url, *, timeout, headers, follow_redirects, trust_env, **options):
+    # Limit the total time as well as individual reads. Slow trickles must not
+    # outlive a worker's ownership lease. Stream raw bytes to bound allocations.
+    limits = timeout if isinstance(timeout, httpx.Timeout) else httpx.Timeout(timeout)
+    deadline = min((limits.read or 180) + (limits.connect or 15), 240)
+    try:
+        async with asyncio.timeout(deadline):
+            async with httpx.AsyncClient(timeout=limits, follow_redirects=follow_redirects, trust_env=trust_env) as client:
+                async with client.stream(method, url, headers={**headers, "Accept-Encoding": "identity"},
+                                         **options) as response:
+                    if response.headers.get("content-encoding", "identity").lower() not in ("", "identity"):
+                        raise httpx.DecodingError("Unexpected encoding")
+                    data = bytearray()
+                    async for chunk in response.aiter_raw():
+                        if len(data) + len(chunk) > MAX_HTTP_RESPONSE:
+                            raise httpx.DecodingError("Response too large")
+                        data.extend(chunk)
+                    return httpx.Response(response.status_code, request=response.request, content=bytes(data))
+    except TimeoutError:
+        raise httpx.ReadTimeout("Model deadline exceeded") from None
+
+
+def bounded_get(url, **kwargs):
+    return asyncio.run(_bounded_request("GET", url, **kwargs))
+
+
+def bounded_post(url, **kwargs):
+    return asyncio.run(_bounded_request("POST", url, **kwargs))
+
+
 def discover_models():
     selected = credential()
     config = settings(selected)
@@ -235,7 +269,7 @@ def discover_models():
         declared = os.getenv("CLAUDE_AVAILABLE_MODELS", "").split(",")
         return sorted({value.strip()[:160] for value in configured + declared if value.strip()})
     try:
-        response = httpx.get(config["base_url"] + "/models", headers=headers(config, selected), timeout=25,
+        response = bounded_get(config["base_url"] + "/models", headers=headers(config, selected), timeout=25,
                              follow_redirects=False, trust_env=selected.source != "file")
         response.raise_for_status()
         data = response.json()
@@ -262,7 +296,7 @@ def completion_request(config, selected, model, prompt, system, max_tokens, time
 
     # Keep all provider diagnostics private. Only controlled errors cross this boundary.
     try:
-        response = httpx.post(config["base_url"] + "/chat/completions", headers=headers(config, selected),
+        response = bounded_post(config["base_url"] + "/chat/completions", headers=headers(config, selected),
                               json=body, timeout=timeout, follow_redirects=False, trust_env=selected.source != "file")
         if response.status_code == 429:
             raise ValueError("模型接口限流，请稍后重试")

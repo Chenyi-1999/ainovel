@@ -414,11 +414,13 @@ select {
 }
 .book-list {
   display: grid;
+  grid-template-columns: minmax(0, 1fr);
   gap: 3px;
   max-height: 205px;
   overflow: auto;
 }
 .book-item {
+  min-width: 0;
   min-height: 40px;
   border: 0;
   background: transparent;
@@ -1465,6 +1467,8 @@ select {
   text-align: right;
 }
 .modal-backdrop {
+  grid-template-columns: minmax(0, 1fr);
+  grid-template-rows: minmax(0, 1fr);
   position: fixed;
   inset: 0;
   z-index: 60;
@@ -1475,6 +1479,10 @@ select {
 }
 .modal-card {
   width: min(100%, 560px);
+  min-width: 0;
+  max-height: 100%;
+  overflow: auto;
+  overscroll-behavior: contain;
   position: relative;
   background: #fffefa;
   border: 1px solid #e8e7de;
@@ -1511,6 +1519,7 @@ select {
 }
 .modal-card form {
   display: grid;
+  grid-template-columns: minmax(0, 1fr);
   gap: 9px;
 }
 .modal-card form > textarea {
@@ -1524,6 +1533,7 @@ select {
 }
 .modal-actions {
   display: flex;
+  flex-wrap: wrap;
   justify-content: flex-end;
   gap: 8px;
   padding-top: 7px;
@@ -1803,6 +1813,10 @@ select {
     align-items: flex-start;
     flex-direction: column;
   }
+  .modal-card .settings-grid > *, .modal-card form > textarea { min-width: 0; }
+  .modal-card form .modal-actions { display: grid; grid-template-columns: minmax(0, 1fr); }
+  .modal-card form .modal-actions .primary { grid-row: 1; }
+  .modal-card form .modal-actions .button { min-height: 44px; }
   .modal-card {
     padding: 25px 19px;
   }

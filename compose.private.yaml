@@ -8,6 +8,7 @@ services:
     environment:
       LLM_PROVIDER_FILE: /private-provider/provider.json
       LLM_PROVIDER_TRUST_PROXY: "true"
+      AINOVEL_SSH_LOGIN: "1"
     volumes:
       - ${PROVIDER_DIR:-./.secrets/provider}:/private-provider:rw
   worker:

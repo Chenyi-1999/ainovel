@@ -1,8 +1,17 @@
 # Separate project, separate .env and volumes. No paid provider or published mock.
 # Only for an isolated, fresh verification stack, never as a production overlay.
 services:
+  web:
+    networks: [default, simulation]
+  db:
+    networks: [simulation]
+  redis:
+    networks: [simulation]
   api:
+    networks: [simulation]
+    volumes: !reset []
     environment: &fixture
+      LLM_PROVIDER_FILE: ""
       LLM_API_KEY: isolated-test-credential
       LLM_BASE_URL: http://fixture:8090/v1
       LLM_MODEL: serial-fixture
@@ -13,8 +22,11 @@ services:
       fixture:
         condition: service_started
   worker:
+    networks: [simulation]
+    volumes: !reset []
     environment: *fixture
   fixture:
+    networks: [simulation]
     image: ainovel-api:${AINOVEL_TAG:-latest}
     command: ["python", "/verify/serial_fixture.py"]
     environment:
@@ -23,3 +35,6 @@ services:
       - ./scripts/serial_fixture.py:/verify/serial_fixture.py:ro
     mem_limit: 48m
     restart: "no"
+networks:
+  simulation:
+    internal: true

@@ -126,6 +126,19 @@ const statusLabel = (status: string) =>
     stopped: "已结束",
   })[status] || status;
 
+// Redeem a desktop sign-in once even under React StrictMode. Remove the
+// fragment before rendering; no ticket goes to local/session storage or logs.
+let signIn: Promise<unknown> | undefined;
+function initialSession() {
+  const fragment = window.location.hash;
+  if (fragment.startsWith("#launch=")) {
+    history.replaceState(null, "", window.location.pathname + window.location.search);
+    signIn = api("/login/launch", { method: "POST", body: fragment.slice(8),
+      headers: { "Content-Type": "text/plain" } });
+  }
+  return signIn ?? api("/me");
+}
+
 function App() {
   const [authenticated, setAuthenticated] = useState<boolean | null>(null);
   const [password, setPassword] = useState("");
@@ -278,12 +291,16 @@ function App() {
   };
 
   useEffect(() => {
-    api("/me")
+    initialSession()
       .then(async () => {
         setAuthenticated(true);
         await refreshNovels();
       })
-      .catch(() => setAuthenticated(false));
+      .catch(() => {
+        if (signIn) setError("快捷登录已失效，请重新打开桌面上的纸间。");
+        setAuthenticated(false);
+      })
+      .finally(() => { signIn = undefined; });
   }, [refreshNovels]);
   const refreshSettings = useCallback(async () => {
     setSettings(await api("/settings"));

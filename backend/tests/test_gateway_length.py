@@ -21,7 +21,7 @@ def test_http_budget_and_length_stop(client, novel, monkeypatch, capsys, purpose
         return httpx.Response(200, request=httpx.Request("POST", url), json={
             "choices": [{"message": {"content": "private-body"}, "finish_reason": reason}],
             "usage": {"prompt_tokens": 20, "completion_tokens": 674}})
-    monkeypatch.setattr(gateway.httpx, "post", response)
+    monkeypatch.setattr(gateway, "bounded_post", response)
     if reason == "length":
         with pytest.raises(ValueError, match="长度上限"):
             gateway.complete(novel["id"], None, purpose, "private-prompt", "private-system", max_tokens=18000)
@@ -58,7 +58,7 @@ def test_http_worker_status_distinguishes_stop_and_length(client, novel, monkeyp
             "choices": [{"message": {"content": json.dumps(content)},
                          "finish_reason": "length" if phase == truncated_phase else "stop"}],
             "usage": {"prompt_tokens": 20, "completion_tokens": 100}})
-    monkeypatch.setattr(gateway.httpx, "post", response)
+    monkeypatch.setattr(gateway, "bounded_post", response)
     task = submit(client, novel, "write", target_words=4800)
     run()
     completed = client.get(f"/api/jobs/{task['id']}").json()

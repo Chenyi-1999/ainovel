@@ -285,3 +285,80 @@ def test_measured_total_is_covered_even_if_every_chapter_hits_lower_bound(total,
         written += word_bounds(target)[0]
         assert total - written <= 5400 * (remaining - 1)
     assert written >= total
+
+@pytest.mark.parametrize("edit_while_paused", [True, False])
+def test_prior_round_rebuilt_before_continuation(client, novel, mock, edit_while_paused):
+    first = start(client, novel, total_words=5000)
+    assert drain(client, first)["status"] == "succeeded"
+    path = prefix(novel)
+    if edit_while_paused:
+        second = start(client, novel, idempotency_key="second", pause_after=1)
+        assert drain(client, second)["current"] == 1
+    chapter = client.get(path + "/chapters").json()[0]
+    body = chapter["content"] + "这页是后来补上的。"
+    assert client.patch("/api/chapters/" + chapter["id"], json={"revision": 1, "content": body}).status_code == 200
+    assert client.get(path + "/serial").json()["stale_notes"] == (6 if edit_while_paused else 5)
+    before = len(mock)
+    if edit_while_paused:
+        resume(client, second, refresh_context=True)
+    else:
+        second = start(client, novel, idempotency_key="second", max_calls=2)
+        partial = drain(client, second)
+        assert partial["status"] == "paused" and partial["result"]["calls_used"] == 2
+        assert not partial["result"]["plan_ready"]
+        resume(client, second)
+    final = drain(client, second)
+    assert final["status"] == "succeeded"
+    assert [item[1]["number"] for item in mock[before:before+5]] == [1, 2, 3, 4, 5]
+    assert mock[before][1]["content"] == body
+    assert client.get(path + "/serial").json()["stale_notes"] == 0
+    with Session() as db:
+        assert db.get(SerialRun, first["id"]).threads[0]["last_number"] == 5
+        assert db.get(SerialRun, second["id"]).threads[0]["last_number"] == 8
+        assert latest_states(db, novel["id"], 9, ["秋澜"])[0]["number"] == 1
+    assert final["result"]["words"] == sum(count_body_words(row["content"]) for row in
+                                           client.get(path + "/chapters").json()[5:])
+    assert final["result"]["calls_used"] == len(mock) - fetch(client, first)["result"]["calls_used"]
+
+def test_usage_pause_line_is_cumulative_and_checked_before_next_request(client, novel, mock, monkeypatch):
+    url = prefix(novel) + "/serial"
+    assert client.post(url, json={"idempotency_key": "no-price", "cost_limit": 1}).status_code == 409
+    assert client.patch("/api/settings", json={"input_price_per_million": 10,
+                                               "output_price_per_million": 10}).status_code == 200
+    original = gateway.complete
+
+    def priced(novel_id, job_id, purpose, prompt, system, **kw):
+        gateway.record_usage(novel_id, job_id, purpose, "fixture", gateway.settings(), 1000, 1000)
+        return original(novel_id, job_id, purpose, prompt, system, **kw)
+    monkeypatch.setattr(gateway, "complete", priced)
+    job = start(client, novel, cost_limit=.055)
+    partial = drain(client, job)
+    assert partial["status"] == "paused" and partial["result"]["saved_sections"] == 1
+    assert len(mock) == 3 and "金额" in partial["result"]["reason"]
+    assert client.get(url).json()["spend"] == {"estimated": .06, "unpriced": 0}
+    assert client.post(f"/api/jobs/{job['id']}/resume", json=resume_body(client, job)).status_code == 409
+    resume(client, job, cost_limit=.5)
+    assert drain(client, job)["status"] == "succeeded"
+    assert len(mock) == 14 and client.get(url).json()["spend"]["estimated"] == .28
+
+
+def test_missing_usage_pauses_before_another_request(client, novel, mock):
+    assert client.patch("/api/settings", json={"input_price_per_million": 1,
+                                               "output_price_per_million": 5}).status_code == 200
+    job = start(client, novel, cost_limit=1)
+    partial = drain(client, job)
+    assert partial["status"] == "paused" and len(mock) == 1 and "计费" in partial["result"]["reason"]
+    assert client.post(f"/api/jobs/{job['id']}/resume", json=resume_body(client, job)).status_code == 409
+    resume(client, job, accept_unpriced=True)
+    assert drain(client, job)["status"] == "paused" and len(mock) == 2
+
+
+def test_past_arcs_use_job_and_exclusive_cursor(client, novel, mock):
+    job = start(client, novel)
+    step()
+    step()
+    url = prefix(novel) + "/serial/arcs"
+    assert client.get(url, params={"job_id": "other", "before": 5}).status_code == 409
+    assert client.get(url, params={"job_id": job["id"], "before": 1}).json()["arcs"] == []
+    page = client.get(url, params={"job_id": job["id"], "before": 2}).json()
+    assert [a["start"] for a in page["arcs"]] == [1]

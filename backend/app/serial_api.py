@@ -4,12 +4,12 @@ from typing import Literal
 
 from fastapi import APIRouter, Depends, HTTPException, Query
 from pydantic import BaseModel, ConfigDict, Field
-from sqlalchemy import func, select, update
+from sqlalchemy import case, func, select, update
 from sqlalchemy.exc import IntegrityError
 
 from . import gateway, provider
 from .auth import require_auth
-from .db import Chapter, Job, Novel, SerialArc, SerialNote, SerialRun, now, serialize, uid
+from .db import Chapter, Job, Novel, SerialArc, SerialNote, SerialRun, Usage, now, serialize, uid
 from .dependencies import database
 from .length import count_body_words
 from .prompts import selected_snapshot
@@ -29,6 +29,7 @@ class SerialInput(BaseModel):
     instructions: str = Field(default="", max_length=1500)
     pause_after: Literal[-1, 0, 1] = 1
     max_calls: int = Field(default=50, ge=1, le=50000)
+    cost_limit: float | None = Field(default=None, gt=0, le=10000000, allow_inf_nan=False)
     prompt_template_id: str | None = Field(default=None, max_length=36)
     idempotency_key: str = Field(min_length=1, max_length=150)
 
@@ -38,6 +39,8 @@ class ResumeInput(BaseModel):
     max_calls: int = Field(ge=1, le=50000)
     pause_after: Literal[0, 1] = 1
     refresh_context: bool = False
+    cost_limit: float | None = Field(default=None, gt=0, le=10000000, allow_inf_nan=False)
+    accept_unpriced: bool = False
     expected_updated_at: str = Field(min_length=1, max_length=64)
 
 
@@ -65,6 +68,25 @@ def checked_key():
         raise HTTPException(409, "请先在模型设置中保存 API 密钥和模型，再开始长篇写作")
 
 
+def job_spend(db, job):
+    # Count even requests with missing usage, including a crash between reservation
+    # and network response. No token estimates are fabricated for these attempts.
+    valid = (Usage.input_tokens > 0) & (Usage.output_tokens > 0) & (Usage.estimated_cost > 0)
+    amount, priced = db.execute(select(func.sum(Usage.estimated_cost),
+        func.sum(case((valid, 1), else_=0))).where(
+        Usage.novel_id == job.novel_id, Usage.job_id == job.id)).one()
+    return {"estimated": round(amount or 0, 9),
+            "unpriced": max(0, job.result["calls_used"] - (priced or 0))}
+
+
+def check_cost_prices(limit):
+    if limit is None:
+        return
+    config = gateway.settings()
+    if not all(config.get(role + "_price_per_million", 0) > 0 for role in ("input", "output")):
+        raise HTTPException(409, "请在模型设置中保存正数的输入、输出单价，再使用估算金额暂停功能")
+
+
 def commit_wake(db, job):
     try:
         db.commit()
@@ -80,7 +102,10 @@ def start(novel_id: str, body: SerialInput, db=Depends(database)):
     provider.lock_configuration(db)
     book = get_or_404(db, Novel, novel_id)
     db.refresh(book, with_for_update=True)
-    fingerprint_value = fingerprint({"kind": "serial", **body.model_dump(exclude={"idempotency_key"})})
+    spec = body.model_dump(exclude={"idempotency_key"})
+    if body.cost_limit is None:
+        spec.pop("cost_limit", None)  # preserve keys from the first schema-3 release
+    fingerprint_value = fingerprint({"kind": "serial", **spec})
     duplicate = db.scalar(select(Job).where(Job.novel_id == novel_id,
                                             Job.idempotency_key == body.idempotency_key))
     if duplicate:
@@ -95,7 +120,9 @@ def start(novel_id: str, body: SerialInput, db=Depends(database)):
     if count > 2000:
         raise HTTPException(422, "单轮最多 2000 章，请提高每章字数或缩短本轮目标")
     checked_key()
-    payload = body.model_dump(exclude={"idempotency_key"})
+    check_cost_prices(body.cost_limit)
+    prepare_prior_threads(db, novel_id)
+    payload = spec
     snapshot = selected_snapshot(db, body.prompt_template_id, book, "write", body.instructions)
     if snapshot:
         if len(snapshot["rendered"]) > 11000:
@@ -156,8 +183,33 @@ def topology_matches(db, job):
     return last_number(db, job.novel_id) == job.result["start_number"] + job.current - 1
 
 
+def stale_count(db, novel_id):
+    return db.scalar(select(func.count()).select_from(SerialNote).where(
+        SerialNote.novel_id == novel_id, SerialNote.stale.is_(True)))
+
+
+def prepare_prior_threads(db, novel_id, exclude=None):
+    """Replay only valid events for each affected round. Thread IDs are scoped to one round."""
+    affected = select(SerialNote.job_id).where(SerialNote.novel_id == novel_id, SerialNote.stale.is_(True))
+    if exclude:
+        affected = affected.where(SerialNote.job_id != exclude)
+    runs = {r.job_id: r for r in db.scalars(select(SerialRun).where(SerialRun.job_id.in_(affected)))}
+    if not runs:
+        return
+    threads = {k: new_threads(run.plan) for k, run in runs.items()}
+    rows = db.execute(select(SerialNote.job_id, SerialNote.number, SerialNote.events).where(
+        SerialNote.novel_id == novel_id, SerialNote.job_id.in_(list(runs)), SerialNote.stale.is_(False)
+    ).order_by(SerialNote.number))
+    for job_id, number, events in rows:
+        if events:
+            threads[job_id] = advance_threads(threads[job_id], events, number)
+    for key, run in runs.items():
+        run.threads = threads[key]
+
+
 def refresh_progress(db, job, run, book):
     """Keep valid history, invalidate only dependent draft work and re-read edits."""
+    prepare_prior_threads(db, book.id, job.id)
     run.context_revision = book.context_revision
     run.staging = {}
     first = job.result["start_number"]
@@ -200,6 +252,15 @@ def resume(job_id: str, body: ResumeInput, db=Depends(database)):
     checked_key()
     if body.max_calls < job.payload["max_calls"] or body.max_calls <= job.result["calls_used"]:
         raise HTTPException(409, "调用预算为本轮累计上限，不可调低或小于等于已使用次数")
+    cost_limit = body.cost_limit if body.cost_limit is not None else job.payload.get("cost_limit")
+    check_cost_prices(cost_limit)
+    if cost_limit is not None:
+        spend = job_spend(db, job)
+        if spend["estimated"] >= cost_limit:
+            raise HTTPException(409, "已达到估算金额暂停线，请核对账单后调高金额")
+        if spend["unpriced"] > job.payload.get("accepted_unpriced", 0) and not body.accept_unpriced:
+            raise HTTPException(409, "有无法估价的调用，请先核对账单并确认后继续")
+        job.payload = {**job.payload, "cost_limit": cost_limit, "accepted_unpriced": spend["unpriced"]}
     if not topology_matches(db, job):
         raise HTTPException(409, "本轮之外新增了章节，请结束本轮，按当前正文重新规划续篇")
     if book.context_revision != run.context_revision:
@@ -218,8 +279,9 @@ def resume(job_id: str, body: ResumeInput, db=Depends(database)):
 def progress(novel_id: str, before: int | None = Query(None, ge=1), db=Depends(database)):
     book = get_or_404(db, Novel, novel_id)
     job = latest(db, novel_id)
+    stale_notes = stale_count(db, novel_id)
     if not job:
-        return {"job": None, "plan": None, "arc": None, "arcs": [], "notes": [], "threads": [], "changed": False}
+        return {"job": None, "plan": None, "arc": None, "arcs": [], "notes": [], "threads": [], "changed": False, "stale_notes": stale_notes}
     run = db.get(SerialRun, job.id)
     stmt = select(SerialNote).where(SerialNote.job_id == job.id)
     if before:
@@ -229,6 +291,16 @@ def progress(novel_id: str, before: int | None = Query(None, ge=1), db=Depends(d
                       .order_by(SerialArc.start.desc()).limit(12)).all()
     changed = book.context_revision != run.context_revision or not topology_matches(db, job)
     return {"job": serial_public(job), "plan": run.plan or None, "arc": arcs[0] if arcs else None,
-            "arcs": arcs, "changed": changed,
+            "arcs": arcs, "changed": changed, "stale_notes": stale_notes, "spend": job_spend(db, job),
             "threads": new_threads(run.plan) if changed else run.threads,
             "notes": [{k: v for k, v in serialize(note).items() if k != "digest"} for note in notes]}
+
+@router.get("/novels/{novel_id}/serial/arcs")
+def prior_arcs(novel_id: str, job_id: str = Query(min_length=1, max_length=36),
+               before: int = Query(ge=1), db=Depends(database)):
+    job = latest(db, novel_id)
+    if not job or job.id != job_id:
+        raise HTTPException(409, "当前轮次已变更，请重新读取连载资料")
+    rows = db.scalars(select(SerialArc.plan).where(SerialArc.job_id == job.id, SerialArc.stale.is_(False),
+                      SerialArc.start < before).order_by(SerialArc.start.desc()).limit(12)).all()
+    return {"arcs": rows, "job_id": job.id}

@@ -8,7 +8,7 @@ from sqlalchemy import delete, select
 from . import gateway
 from .db import Chapter, Job, Novel, SerialArc, SerialNote, SerialRun, SerialState, Session, now
 from .length import count_body_words, require_word_range
-from .serial_api import stop, topology_matches
+from .serial_api import job_spend, stop, topology_matches
 from .serial_context import make_context
 from .serial_plan import (ARC_GUIDE, NOTE_GUIDE, PLAN_GUIDE, chapter_target, check_repetition,
                           checked_arc, checked_note, checked_plan, new_threads, packed, volume_ranges)
@@ -31,9 +31,17 @@ def owned(job, *, book_lock=False):
 
 def reserve(job, phase):
     """Persist a conservative upper bound before a request, even on timeout/crash."""
-    with owned(job) as (_, live, _run):
+    with owned(job) as (db, live, _run):
         used = live.result["calls_used"]
-        if used >= live.payload["max_calls"]:
+        limit = live.payload.get("cost_limit")
+        spend = job_spend(db, live) if limit is not None else None
+        if spend and spend["unpriced"] > live.payload.get("accepted_unpriced", 0):
+            stop(live, "paused", "部分调用缺少完整计费信息，请核对供应商账单后继续")
+            blocked = True
+        elif spend and spend["estimated"] >= limit:
+            stop(live, "paused", "本轮已达到估算金额暂停线，请核对供应商账单后调整金额")
+            blocked = True
+        elif used >= live.payload["max_calls"]:
             stop(live, "paused", "已达到本轮调用上限，请核对用量并增加累计上限后继续")
             blocked = True
         else:
@@ -229,19 +237,25 @@ def write_one(job, inputs):
 
 
 def refresh_note(job, old, threads, history):
-    number, chapter_id, revision, title, content, close_arc = old
+    source_job_id, number, chapter_id, revision, title, content, close_arc = old
+    if not content.strip() or len(content) > 24000:
+        raise ValueError(f"正文第 {number} 章为空或超过 24000 字，请整理后刷新笔记")
     note, next_threads = extract(job, number, {"title": title, "content": content}, threads, close_arc, history)
     with owned(job, book_lock=True) as (db, live, run):
         chapter = db.get(Chapter, chapter_id)
         if chapter.revision != revision or run.context_revision != db.get(Novel, job.novel_id).context_revision:
             raise ValueError("正文又有变更，不能更新旧笔记")
-        row = db.scalar(select(SerialNote).where(SerialNote.job_id == job.id, SerialNote.chapter_id == chapter_id))
+        row = db.scalar(select(SerialNote).where(SerialNote.job_id == source_job_id,
+                       SerialNote.novel_id == job.novel_id, SerialNote.chapter_id == chapter_id))
+        if not row or not row.stale:
+            raise ValueError("连续性笔记已更改，请刷新后重试")
         for key, value in note.items():
             setattr(row, key, value)
         row.stale, row.source_revision = False, revision
         row.words, row.digest = count_body_words(content), digest(content)
         record_states(db, row)
-        run.threads = next_threads
+        source_run = run if source_job_id == job.id else db.get(SerialRun, source_job_id)
+        source_run.threads = next_threads
         yield_queue(live, f"已按现有正文更新第 {number} 章笔记")
 
 
@@ -261,28 +275,32 @@ def run_step(job: Job):
             raise Superseded()
         if book.context_revision != run.context_revision or not topology_matches(db, job):
             raise ValueError("资料已更改，请核对原稿并刷新创作资料")
-        if not run.plan:
+        # Rebuild earlier rounds before planning. The active job pays for
+        # each call, while quote sources and thread IDs stay in their original round.
+        stale = db.scalar(select(SerialNote).where(SerialNote.novel_id == job.novel_id,
+                          SerialNote.stale.is_(True), SerialNote.number < number)
+                          .order_by(SerialNote.number).limit(1))
+        if stale:
+            source = db.get(Chapter, stale.chapter_id)
+            source_run = run if stale.job_id == job.id else db.get(SerialRun, stale.job_id)
+            old = (stale.job_id, source.number, source.id, source.revision, source.title,
+                   source.content, bool(stale.milestone))
+            fn, args = refresh_note, (old, source_run.threads, previous_summaries(db, stale.job_id, source.number))
+        elif not run.plan:
             fn, args = plan_book, (make_context(db, book, job, run, number),)
         else:
-            stale = db.scalar(select(SerialNote).where(SerialNote.job_id == job.id,
-                              SerialNote.stale.is_(True)).order_by(SerialNote.number).limit(1))
-            if stale:
-                source = db.get(Chapter, stale.chapter_id)
-                old = (source.number, source.id, source.revision, source.title, source.content, bool(stale.milestone))
-                fn, args = refresh_note, (old, run.threads, previous_summaries(db, job.id, source.number))
+            arc = db.scalar(select(SerialArc).where(SerialArc.job_id == job.id,
+                            SerialArc.stale.is_(False), SerialArc.start <= number,
+                            SerialArc.end >= number).order_by(SerialArc.start.desc()).limit(1))
+            if not arc:
+                volume = next(item for item in run.plan["volumes"] if item["start"] <= number <= item["end"])
+                end = min(number + 7, volume["end"])
+                ctx = make_context(db, book, job, run, number, end=end)
+                fn, args = plan_arc, (ctx, number, end, volume["number"])
             else:
-                arc = db.scalar(select(SerialArc).where(SerialArc.job_id == job.id,
-                                SerialArc.stale.is_(False), SerialArc.start <= number,
-                                SerialArc.end >= number).order_by(SerialArc.start.desc()).limit(1))
-                if not arc:
-                    volume = next(item for item in run.plan["volumes"] if item["start"] <= number <= item["end"])
-                    end = min(number + 7, volume["end"])
-                    ctx = make_context(db, book, job, run, number, end=end)
-                    fn, args = plan_arc, (ctx, number, end, volume["number"])
-                else:
-                    ctx = make_context(db, book, job, run, number, arc=arc.plan)
-                    recent = db.scalars(select(Chapter.content).where(Chapter.novel_id == job.novel_id,
-                                        Chapter.number < number).order_by(Chapter.number.desc()).limit(3)).all()
-                    history = previous_summaries(db, job.id, number) if number == arc.end else []
-                    fn, args = write_one, ((number, ctx, run.staging, run.threads, number == arc.end, history, recent),)
+                ctx = make_context(db, book, job, run, number, arc=arc.plan)
+                recent = db.scalars(select(Chapter.content).where(Chapter.novel_id == job.novel_id,
+                                    Chapter.number < number).order_by(Chapter.number.desc()).limit(3)).all()
+                history = previous_summaries(db, job.id, number) if number == arc.end else []
+                fn, args = write_one, ((number, ctx, run.staging, run.threads, number == arc.end, history, recent),)
     fn(job, *args)

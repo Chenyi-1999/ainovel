@@ -10,6 +10,7 @@ from sqlalchemy import case, delete, func, select, text
 from sqlalchemy.exc import IntegrityError
 
 from . import gateway, provider
+from .launch import router as launch_router
 from .serial_api import router as serial_router, serial_public
 from .auth import COOKIE, check_origin, issue_session, require_auth, verify_password
 from .db import Chapter, Job, Memory, Novel, Session, Setting, Usage, Version, PromptTemplate, PromptRevision, StoryEntity, StoryRelation, Foreshadow, SerialRun, SerialArc, SerialNote, SerialState, initialize, serialize
@@ -30,6 +31,7 @@ app = FastAPI(title="小说生产工作台", lifespan=lifespan, docs_url=None, r
 app.include_router(prompt_router)
 app.include_router(story_router)
 app.include_router(provider.router)
+app.include_router(launch_router)
 app.include_router(serial_router)
 
 
