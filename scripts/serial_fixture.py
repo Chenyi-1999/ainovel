@@ -1,6 +1,5 @@
 """Deterministic OpenAI-compatible test fixture. Only run on an isolated test network."""
 import json
-import re
 from http.server import BaseHTTPRequestHandler, HTTPServer
 
 PROBE = "只回复 OK。"
@@ -71,6 +70,16 @@ def answer(prompt, system):
         return "OK"
     assert len(prompt) + len(system) <= 48000
     data = json.loads(prompt.rsplit("\n", 1)[-1])
+    ctx = data.get("context", {})
+    if "section_id" in data and ctx.get("title", "").startswith("模拟波动验收 ·"):
+        n, section = ctx["chapter_number"], data["section_id"]
+        last = section == data["section_count"]
+        budget = data["section_target_words"]
+        if n % 37 == 0 and last and "重新写末节" not in system and section > 1 and budget >= 500:
+            data["section_target_words"] = 100
+        elif n % 37 != 0:
+            drift = 3 if ctx.get("finale") and last else (-6, -2, 3, 5, 2, -4, 0)[(n * 3 + section * 5) % 7]
+            data["section_target_words"] = budget + budget * drift // 100
     return json.dumps(object_for(data), ensure_ascii=False)
 
 
@@ -102,6 +111,8 @@ class Handler(BaseHTTPRequestHandler):
                 spec = json.loads(prompt.rsplit("\n", 1)[-1])
                 stage = spec.get("stage") or ("write" if "section_id" in spec else "audit")
                 ctx = spec.get("context", {})
+                if stage == "write":
+                    flags.update(repair="重新写末节" in system, varied=ctx.get("title", "").startswith("模拟波动验收 ·"))
                 if stage == "write" and ctx.get("finale"):
                     flags.update(finale="全书收官" in system,
                                  recalled=any(s["name"] == "秋澜" and s["number"] == 1

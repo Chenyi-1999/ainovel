@@ -23,7 +23,7 @@ DEFAULT_PROVIDER_URLS = frozenset({
     "https://dashscope.aliyuncs.com/compatible-mode/v1",
 })
 ROLE_FIELDS = ("outline_model", "writing_model", "review_model", "memory_model")
-TUNING_DEFAULTS = {"temperature": 0.8, "input_price_per_million": 0, "output_price_per_million": 0}
+TUNING_DEFAULTS = {"temperature": 0.8, "output_token_cap": 0, "input_price_per_million": 0, "output_price_per_million": 0}
 CONFIG_ERROR = "服务器的模型 API 配置不可读或已经失效，请检查专用配置文件"
 
 
@@ -283,7 +283,7 @@ def discover_models(selected=None):
                        and row.get("status") not in ("Shutdown", "Retiring")
                        and (urlsplit(config["base_url"]).hostname != "ark.cn-beijing.volces.com"
                             or "TextGeneration" in (row.get("task_type") or []))})
-    except (httpx.HTTPError, httpx.InvalidURL, ValueError, KeyError, AttributeError, TypeError):
+    except (httpx.HTTPError, httpx.InvalidURL, ValueError, KeyError, AttributeError, TypeError, RecursionError):
         raise ValueError("无法读取模型列表，请检查服务器的接口地址和密钥配置") from None
 
 
@@ -302,14 +302,22 @@ def completion_request(config, selected, model, prompt, system, max_tokens, time
     try:
         response = bounded_post(config["base_url"] + "/chat/completions", headers=headers(config, selected),
                               json=body, timeout=timeout, follow_redirects=False, trust_env=selected.source != "file")
-        if response.status_code == 429:
+        if response.status_code in (402, 429):
+            try:
+                code = response.json().get("error", {}).get("code")
+            except (ValueError, AttributeError, RecursionError):
+                code = None
+            if response.status_code == 402 or code in ("insufficient_quota", "billing_hard_limit_reached"):
+                raise ValueError("模型账户余额或可用额度不足，请核对供应商账单后继续")
             raise ValueError("模型接口限流，请稍后重试")
+        if response.status_code in (400, 413, 422):
+            raise ValueError("模型拒绝请求参数，请核对文本模型名称、上下文容量和模型设置中的单次输出上限")
         if response.status_code in (401, 403):
             raise ValueError("模型接口认证失败，请检查密钥或模型权限")
         if response.status_code == 404:
             try:
                 error_code = response.json().get("error", {}).get("code")
-            except (ValueError, AttributeError):
+            except (ValueError, AttributeError, RecursionError):
                 error_code = None
             if error_code == "ModelNotOpen":
                 raise ValueError("模型尚未开通，请在火山方舟控制台开通模型，或填写已开通的 Model ID / Endpoint ID")
@@ -321,7 +329,7 @@ def completion_request(config, selected, model, prompt, system, max_tokens, time
             content = choice["message"].get("content")
             usage = data.get("usage")
             return content, usage if isinstance(usage, dict) else {}, choice.get("finish_reason")
-        except (ValueError, KeyError, IndexError, TypeError, AttributeError):
+        except (ValueError, KeyError, IndexError, TypeError, AttributeError, RecursionError):
             raise ValueError("模型接口返回异常，已保留原文；请检查模型配置后重试") from None
     except httpx.TimeoutException:
         raise ValueError("模型接口响应超时，已保留原文；请重试") from None
@@ -332,8 +340,8 @@ def completion_request(config, selected, model, prompt, system, max_tokens, time
 
 
 def verify_completion(content, finish_reason, selected):
-    if finish_reason == "length":
-        raise ValueError("模型输出达到长度上限，未保存截断内容；请缩短目标篇幅后重试")
+    if finish_reason in ("length", "max_tokens"):
+        raise ValueError("模型输出达到长度上限，未保存截断内容。请核对单次输出上限或缩短篇幅后重试")
     if not isinstance(content, str) or not content.strip():
         raise ValueError("模型没有返回可用正文，请重试")
     if contains_key(content, selected):
@@ -383,6 +391,9 @@ def complete(novel_id, job_id, purpose, prompt, system, max_tokens=6500):
     model = config[role + "_model"]
     if config["transport"] == "claude_cli":
         return complete_cli(novel_id, job_id, purpose, prompt, system, max_tokens, config, model, selected)
+    # A compatible endpoint can reject even a short request if its requested
+    # budget exceeds the model's allowed maximum. The probe uses only 128.
+    max_tokens = min(max_tokens, config.get("output_token_cap") or max_tokens)
     content, usage, reason = completion_request(config, selected, model, prompt, system, max_tokens,
                                                  httpx.Timeout(180, connect=15))
     record_usage(novel_id, job_id, purpose, model, config,
@@ -426,18 +437,22 @@ def parse_json(value):
         value = value.split("\n", 1)[-1].rsplit("```", 1)[0].strip()
     try:
         result = json.loads(value)
-    except json.JSONDecodeError:
-        raise ValueError("模型返回的结构化内容格式不正确，请重试")
+    except (ValueError, RecursionError):
+        raise ValueError("模型返回的结构化内容格式不正确，请重试") from None
     if not isinstance(result, dict):
         raise ValueError("模型返回的结构化内容必须是对象，请重试")
     return result
 
 
 def token_count(value):
+    # Values outside a PostgreSQL integer cannot be recorded as valid usage.
+    if type(value) is not int and not (isinstance(value, str) and value.isascii() and value.isdecimal()):
+        return 0
     try:
-        return max(0, int(value or 0))
+        count = int(value)
     except (ValueError, TypeError, OverflowError):
         return 0
+    return count if 0 <= count <= 2_147_483_647 else 0
 
 
 def completion_metadata(purpose, max_tokens, finish_reason, output_tokens):

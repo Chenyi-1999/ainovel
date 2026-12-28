@@ -11,7 +11,7 @@ from sqlalchemy.exc import IntegrityError
 
 from . import gateway, provider
 from .launch import router as launch_router
-from .serial_api import router as serial_router, serial_public
+from .serial_api import RESUMABLE, latest as latest_serial, router as serial_router, serial_public
 from .auth import COOKIE, check_origin, issue_session, require_auth, verify_password
 from .db import Chapter, Job, Memory, Novel, Session, Setting, Usage, Version, PromptTemplate, PromptRevision, StoryEntity, StoryRelation, Foreshadow, SerialRun, SerialArc, SerialNote, SerialState, initialize, serialize
 from .dependencies import database
@@ -233,6 +233,13 @@ def skills():
     return SKILLS
 
 
+def protect_serial_outline(db, novel_id, kind):
+    if kind == "outline":
+        serial = latest_serial(db, novel_id)
+        if serial and serial.status in RESUMABLE and serial.result.get("plan_ready"):
+            raise HTTPException(409, "本轮长篇仍可继续。请直接编辑已生成的大纲，或先结束本轮再生成新大纲")
+
+
 @app.post("/api/novels/{novel_id}/jobs", dependencies=auth)
 def create_job(novel_id: str, body: JobInput, db=Depends(database)):
     provider.lock_configuration(db)
@@ -248,6 +255,7 @@ def create_job(novel_id: str, body: JobInput, db=Depends(database)):
     if body.skill_id is not None and body.skill_id != body.kind:
         raise HTTPException(422, "Skill与任务类型不匹配")
     assert_idle(db, novel_id)
+    protect_serial_outline(db, novel_id, body.kind)
     payload = body.model_dump()
     template = selected_snapshot(db, body.prompt_template_id, book, body.kind, body.instructions)
     if template:
@@ -318,6 +326,7 @@ def retry_job(job_id: str, db=Depends(database)):
     if row.status not in ("failed", "cancelled"):
         raise HTTPException(409, "只有失败或停止的任务可以重试")
     assert_idle(db, row.novel_id)
+    protect_serial_outline(db, row.novel_id, row.kind)
     db.refresh(row, with_for_update=True)
     if row.status not in ("failed", "cancelled"):
         raise HTTPException(409, "任务状态已变化，请刷新后重试")
@@ -342,6 +351,7 @@ class SettingsPatch(BaseModel):
     review_model: str | None = Field(default=None, min_length=1, max_length=160)
     memory_model: str | None = Field(default=None, min_length=1, max_length=160)
     temperature: float | None = Field(default=None, ge=0, le=2)
+    output_token_cap: int | None = Field(default=None, strict=True, ge=0, le=18000)
     input_price_per_million: float | None = Field(default=None, ge=0, le=10000)
     output_price_per_million: float | None = Field(default=None, ge=0, le=10000)
 
@@ -359,6 +369,8 @@ def patch_settings(body: SettingsPatch, db=Depends(database)):
     provider.lock_configuration(db)
     provider.assert_no_active_jobs(db)
     value = body.model_dump(exclude_none=True)
+    if 0 < value.get("output_token_cap", 0) < 256:
+        raise HTTPException(422, "单次输出上限可留空，或填写 256 至 18000 之间的整数")
     if "base_url" in value:
         try:
             value["base_url"] = gateway.validate_base_url(value["base_url"])

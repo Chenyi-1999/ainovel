@@ -1,4 +1,5 @@
 """Bounded long-form contracts, independent of model and database."""
+import hashlib
 import json
 import math
 from typing import Annotated, Literal
@@ -152,6 +153,113 @@ def checked_plan(value, start, count):
     unique(plan["threads"], "title", "伏笔标题")
     unique(plan["characters"], "name", "人物名")
     return plan
+
+
+def outline_parts(outline):
+    """Track independent author edits without adding a second outline to every job response."""
+    return {key: hashlib.sha256(packed(outline[key]).encode()).hexdigest()
+            for key in ("ending", "volumes", "threads", "chapter_outline") if key in outline}
+
+
+def linked_outline(plan, outline):
+    # Compatibility for existing schema-3 runs which predate _created_outline.
+    if not plan:
+        return False
+    if plan == outline:
+        return True
+    volumes, threads = outline.get("volumes"), outline.get("threads")
+    if not (isinstance(volumes, list) and isinstance(threads, list)
+            and len(volumes) == len(plan["volumes"]) and len(threads) == len(plan["threads"])):
+        return False
+    return all(isinstance(row, dict) and all(row.get(k) == old[k] for k in ("number", "start", "end"))
+               for row, old in zip(volumes, plan["volumes"])) and all(
+        isinstance(row, dict) and row.get("id") == old["id"] for row, old in zip(threads, plan["threads"]))
+
+
+def initial_author_plan(plan, outline):
+    """Bind usable author facts even if planning ignored them. Never reuse a prior run's ending."""
+    volumes = outline.get("volumes")
+    if (isinstance(volumes, list) and volumes and isinstance(volumes[-1], dict)
+            and type(volumes[-1].get("end")) is int and volumes[-1]["end"] < plan["volumes"][0]["start"]):
+        return plan
+    baseline = outline_parts(outline)
+    result = edited_author_plan(plan, outline, baseline)
+    for key in ("ending", "volumes"):
+        if key in baseline:
+            try:
+                result = edited_author_plan(result, outline, {k: v for k, v in baseline.items() if k != key})
+            except ValueError:
+                # Non-matching legacy layouts remain input to the book planner only.
+                pass
+    return result
+
+
+def edited_author_plan(plan, outline, previous):
+    """Apply a separate author's revisions only to mapped fields of the current round."""
+    changes = outline_parts(outline)
+    changed = {key for key in changes.keys() | previous.keys() if previous.get(key) != changes.get(key)}
+    if "threads" in changed:
+        raise ValueError("独立大纲的伏笔与本轮编号不互通，请还原该项并在伏笔栏目补充")
+    revised = dict(plan)
+    for key, size in (("synopsis", 1200), ("world", 1200), ("main_conflict", 500), ("ending", 500)):
+        if key == "ending" and key not in changed:
+            continue
+        value = outline.get(key)
+        if isinstance(value, str) and value.strip() and len(value) <= size:
+            revised[key] = value.strip()
+        elif key in changed:
+            raise ValueError("修改后的结局须为 1 至 500 字的文本")
+    if "volumes" in changed:
+        proposed = outline.get("volumes")
+        if not isinstance(proposed, list) or len(proposed) != len(plan["volumes"]):
+            raise ValueError("独立大纲的卷数与本轮不一致，请还原分卷")
+        revised["volumes"] = []
+        for item, old in zip(proposed, plan["volumes"]):
+            if (not isinstance(item, dict) or any(k in item and item[k] != old[k] for k in ("number", "start", "end"))
+                    or not any(k in item for k in ("title", "summary", "arc"))):
+                raise ValueError("无法将独立大纲的卷号及范围对应到本轮，请还原分卷")
+            volume = {"title": item.get("title", old["title"]),
+                      "summary": item.get("summary", item.get("arc", old["summary"]))}
+            try:
+                revised["volumes"].append({**old, **Volume.model_validate(volume).model_dump()})
+            except ValueError:
+                raise ValueError("卷名须为 1 至 120 字，卷纲须为 1 至 500 字") from None
+    if "chapter_outline" in changed:
+        raise ValueError("独立大纲的章纲与滚动细纲无法直接对应，请还原章纲")
+    return revised
+
+
+def edited_plan(plan, outline, start, count, written):
+    """Revalidate an edited copy of this run's generated outline, preserving ledger identities."""
+    if outline == plan:
+        return plan
+    raw = {key: outline.get(key) for key in Plan.model_fields}
+    volumes, threads = raw["volumes"], raw["threads"]
+    if not all(isinstance(rows, list) and all(isinstance(x, dict) for x in rows)
+               for rows in (volumes, threads)):
+        raise ValueError("请保留分卷和伏笔数组")
+    spans = volume_ranges(start, count)
+    if len(volumes) != len(spans) or any(any(row.get(k) != v for k, v in span.items())
+                                         for row, span in zip(volumes, spans)):
+        raise ValueError("本轮分卷编号和章号范围不可修改")
+    if [t.get("id") for t in threads] != [t["id"] for t in plan["threads"]]:
+        raise ValueError("请保留自动伏笔的编号、顺序和数量")
+    raw["volumes"] = [{k: row.get(k) for k in Volume.model_fields} for row in volumes]
+    raw["threads"] = [{k: row.get(k) for k in Thread.model_fields} for row in threads]
+    # Previously supplied book titles can be longer than a model-generated title.
+    title = raw["title"]
+    if not isinstance(title, str) or not title.strip() or len(title) > 240:
+        raise ValueError("请填写有效书名")
+    raw["title"] = title[:120]
+    try:
+        updated = checked_plan(raw, start, count)
+    except ValueError:
+        raise ValueError("请检查故事设定、人物、风格及伏笔的必填内容、长度和章号") from None
+    updated["title"] = title
+    for old, new in zip(plan["threads"], updated["threads"]):
+        if min(old["plant"], new["plant"]) < start + written and old != new:
+            raise ValueError("已写章节涉及的自动伏笔不可改动，请在伏笔栏目补充作者提示")
+    return updated
 
 
 def checked_arc(value, start, end, volume):

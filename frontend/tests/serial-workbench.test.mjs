@@ -1,12 +1,13 @@
+import { readOutline } from "../src/outlineEditor.ts";
 import test from "node:test";
 import assert from "node:assert/strict";
 import { serialEstimate, serialBudget, callLimit, isActiveJob, isResumableSerial, serialStatus } from "../src/serialPolicy.ts";
 import { chapterSummary, filterChapterDirectory, matchesChapterRequest } from "../src/chapterDirectory.ts";
 
 test("plans a million new characters without exceeding the supported chapter count", () => {
-  assert.deepEqual(serialEstimate(1_000_000, 2000), { chapters: 500, suggestedCalls: 3262 });
-  assert.deepEqual(serialEstimate(1001, 500), { chapters: 3, suggestedCalls: 26 });
-  assert.deepEqual(serialEstimate(3_000_000, 1500), { chapters: 2000, suggestedCalls: 11012 });
+  assert.deepEqual(serialEstimate(1_000_000, 2000), { chapters: 500, volumes: 13, arcs: 65, fullCalls: 2566, trialCalls: 7 });
+  assert.deepEqual(serialEstimate(1001, 500), { chapters: 3, volumes: 1, arcs: 1, fullCalls: 11, trialCalls: 5 });
+  assert.deepEqual(serialEstimate(3_000_000, 1500), { chapters: 2000, volumes: 16, arcs: 256, fullCalls: 8257, trialCalls: 6 });
   for (const values of [[999, 500], [3_000_001, 1500], [1_000_000, 499], [1_000_000, 5001],
     [1_001_000, 500], [10_000, 500.1], [Number.NaN, 1800]]) {
     assert.equal(serialEstimate(...values), null);
@@ -68,4 +69,36 @@ test("late or mismatched chapter details cannot replace the selected book's text
   assert.equal(matchesChapterRequest(body, "book", "101", { novelId: "new-book", request: 5 }, 5), false);
   assert.equal(matchesChapterRequest(body, "book", "10", { novelId: "book", request: 5 }, 5), false);
   assert.equal(matchesChapterRequest({ ...body, novel_id: "wrong" }, "book", "101", { novelId: "book", request: 5 }, 5), false);
+});
+
+test("a partial last section and volume boundaries count only required model calls", () => {
+  assert.equal(serialEstimate(4000, 2000).fullCalls, 12);
+  assert.equal(serialEstimate(4000, 2000).trialCalls, 7);
+  assert.equal(serialEstimate(1601, 1000).fullCalls, 9);
+  assert.equal(serialEstimate(1000, 5000).fullCalls, 6);
+  assert.equal(serialEstimate(82000, 2000).arcs, 6);
+  for (const target of [500, 601, 800, 1600, 2000, 4400, 5000]) {
+    for (const total of [1001, 45678, 999999, 1000000]) {
+      const e = serialEstimate(total, target);
+      let words = 0, calls = 1 + e.arcs;
+      for (let left = e.chapters; left > 0; left--) {
+        const length = Math.ceil((total - words) / left);
+        words += length;
+        calls += Math.ceil(length / 800) + 2;
+      }
+      assert.equal(e.fullCalls, calls);
+      assert.ok(serialBudget(e.chapters, target, 0) >= e.fullCalls);
+    }
+  }
+});
+
+test("advanced outline edits preserve unseen planning fields and guard malformed previews", () => {
+  const original = { world: "潮汐港", characters: [{ name: "沈遥" }], volumes: [{ title: "灯塔", start: 1 }],
+    threads: [{ id: "F1", due: 57 }], metadata: { revision: 5 } };
+  assert.deepEqual(readOutline(JSON.stringify(original)), { outline: original, error: "" });
+  for (const raw of ["", "{", "null", "[]", '{"characters":{}}', '{"volumes":[null]}',
+    '{"characters":[{"role":{}}]}', '{"world":["a"]}']) {
+    assert.ok(readOutline(raw).error);
+    assert.deepEqual(readOutline(raw).outline, {});
+  }
 });

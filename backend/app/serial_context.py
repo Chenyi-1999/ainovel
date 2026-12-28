@@ -88,6 +88,11 @@ def author_outline(book, plan):
     for name in [*keys, *[k for k in book.outline if k not in keys]]:
         if name not in book.outline:
             continue
+        # The planner can read the author's entire outline. Later requests
+        # only see this volume, the current beat and due thread solutions.
+        if plan and (name in {"title", "threads", "volumes", "chapter_outline", "ending"}
+                     or plan.get(name) == book.outline[name]):
+            continue
         proposed = {**result, name: book.outline[name]}
         if len(packed(proposed)) <= 5400:
             result = proposed
@@ -117,6 +122,10 @@ def make_context(db, book, job, run, number, *, arc=None, end=None):
         packet.update(synopsis=plan["synopsis"], world=plan["world"], main_conflict=plan["main_conflict"],
                       style=plan["style"], volume=volume, finale=end == last,
                       thread_instructions=relevant_threads(run.threads, number, end, finale=end == last))
+        for key in ("synopsis", "world", "main_conflict"):
+            value = packet["author_outline"].get(key)
+            if isinstance(value, str) and value.strip():
+                packet[key] = packet["author_outline"].pop(key)
         if end == volume["end"] and end < last and not arc:
             packet["next_volume"] = plan["volumes"][volume["number"]]
         if volume["end"] == last:

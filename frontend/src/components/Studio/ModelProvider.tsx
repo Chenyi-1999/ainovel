@@ -59,7 +59,7 @@ export default function ModelProvider({ api, locked, onConfigured }: Props) {
   }, [api, applyProvider, reload]);
 
   const editable = !!provider?.enabled && !!provider.secure && provider.allowed_urls.length > 0;
-  const changing = !!provider?.configured && (baseUrl !== provider.base_url || model.trim() !== provider.model);
+  const changing = !!provider?.configured;
   const checkedModel = model.trim();
 
   const readModels = async () => {
@@ -91,7 +91,7 @@ export default function ModelProvider({ api, locked, onConfigured }: Props) {
   const save = async (event: React.FormEvent) => {
     event.preventDefault();
     if (operation.current || !editable || locked || !provider?.allowed_urls.includes(baseUrl) || !checkedModel || !secret.trim()) return;
-    if (changing && !window.confirm("更换模型配置会更新创作各环节的默认模型，并重置温度和估算单价。确认更换？")) return;
+    if (changing && !window.confirm("更换接口、模型或密钥会重设各环节的模型、温度、输出上限和估算单价。确认保存？")) return;
     setBusy("save");
     operation.current = true;
     setError("");
@@ -177,7 +177,7 @@ export default function ModelProvider({ api, locked, onConfigured }: Props) {
           placeholder="填写模型名，或在下方读取目录" maxLength={160} required disabled={!!busy || locked} /></label>
       </div>
       <label>{provider.configured ? "新的 API 密钥" : "API 密钥"}
-        <input type="password" autoComplete="new-password" spellCheck={false} maxLength={1024}
+        <input type="password" autoComplete="new-password" spellCheck={false} maxLength={4096}
           value={secret} onChange={e => { setSecret(e.target.value); setAvailable([]); setNotice(""); }}
           placeholder={provider.configured ? "替换或切换接口时填写" : "仅保存到服务端"} required disabled={!!busy || locked} />
       </label>

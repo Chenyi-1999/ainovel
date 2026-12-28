@@ -312,3 +312,46 @@ def test_preview_models_never_saves_or_reuses_supplier_credentials(connection, p
     blocked = connection.post("/api/provider/models", json={**data, "base_url": DEEPSEEK})
     assert blocked.status_code == 422 and BEARER not in blocked.text
     assert calls == [OPENAI + "/models"] and private_dir.read_bytes() == prior
+
+
+def test_per_request_ceiling_follows_provider_and_does_not_raise_short_limits(connection, novel, monkeypatch):
+    assert save(connection).status_code == 200
+    for bad in (-2, 1, 255, 18001, True, "4096"):
+        assert connection.patch("/api/settings", json={"output_token_cap": bad}).status_code == 422
+    assert connection.patch("/api/settings", json={"output_token_cap": 4096}).json()["output_token_cap"] == 4096
+    captured = []
+    def capture(url, **kwargs):
+        captured.append(kwargs["json"]["max_completion_tokens"])
+        return upstream("文本")(url, **kwargs)
+    monkeypatch.setattr(gateway, "bounded_post", capture)
+    for requested in (15000, 500):
+        gateway.complete(novel["id"], None, "outline", "规划", "小说", max_tokens=requested)
+    assert connection.post("/api/provider/test").json()["ok"]
+    assert captured == [4096, 500, 128]
+    assert save(connection, DEEPSEEK, "other-writer", NEW_BEARER).status_code == 200
+    assert connection.get("/api/settings").json()["output_token_cap"] == 0
+
+
+@pytest.mark.parametrize("status,code,expected", [
+    (400, "bad_parameter", "单次输出上限"),
+    (413, "too_long", "单次输出上限"),
+    (422, "unsupported", "单次输出上限"),
+    (402, None, "余额"),
+    (429, "insufficient_quota", "余额"),
+    (429, "billing_hard_limit_reached", "余额"),
+    (429, "rate_limit", "限流"),
+])
+def test_provider_errors_classify_without_echo(connection, monkeypatch, status, code, expected):
+    assert save(connection).status_code == 200
+    def fail(url, **kwargs):
+        return httpx.Response(status, json={"error": {"message": BEARER, "code": code}},
+                              request=httpx.Request("POST", url))
+    monkeypatch.setattr(gateway, "bounded_post", fail)
+    result = connection.post("/api/provider/test")
+    assert not result.json()["ok"] and expected in result.json()["message"] and BEARER not in result.text
+
+
+@pytest.mark.parametrize("raw,count", [("100", 100), (10, 10), ("3.14", 0), (True, 0), (1.5, 0), (-2, 0),
+                                      (2**40, 0), ("9" * 120, 0), (None, 0)])
+def test_provider_usage_respects_database_range(raw, count):
+    assert gateway.token_count(raw) == count

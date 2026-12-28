@@ -1,3 +1,4 @@
+import { readOutline } from "./outlineEditor";
 import { copyToClipboard } from "./copyText";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
@@ -41,7 +42,7 @@ import RelationStudio from "./components/Studio/RelationStudio";
 import { canLeaveStudio, Memory as StudioMemory, Prompt } from "./components/Studio/shared";
 import { allowedWordRange, countNonWhitespaceCodePoints, writingCallLimit } from "./wordCount";
 import { chapterSummary, filterChapterDirectory, matchesChapterRequest, type Chapter, type ChapterSummary } from "./chapterDirectory";
-import { isActiveJob } from "./serialPolicy";
+import { isActiveJob, isResumableSerial } from "./serialPolicy";
 import ModelProvider from "./components/Studio/ModelProvider";
 import SerialStudio from "./components/Studio/SerialStudio";
 
@@ -376,6 +377,7 @@ function App() {
   );
   const activeJobs = jobs.filter(j => isActiveJob(j.status));
   const editingLocked = activeJobs.length > 0;
+  const serialOutlineLocked = jobs.some(job => job.kind === "serial" && job.result?.plan_ready && isResumableSerial(job.status));
   const editorLocked = editingLocked || chapterLoading || busy;
   const filteredChapters = useMemo(() => filterChapterDirectory(chapters, chapterSearch), [chapters, chapterSearch]);
   const pageSize = 60;
@@ -398,13 +400,11 @@ function App() {
     () => JSON.stringify(novel?.outline || {}, null, 2),
     [novel?.outline],
   );
-  const outlineObject = useMemo(() => {
-    try {
-      return JSON.parse(outlineDraft || outlineText || "{}");
-    } catch {
-      return {};
-    }
-  }, [outlineDraft, outlineText]);
+  const rawOutline = outlineDirtyRef.current ? outlineDraft : outlineText;
+  const { outline: outlineObject, error: outlineError } = useMemo(
+    () => readOutline(rawOutline),
+    [rawOutline],
+  );
   const editOutline = (value: string) => {
     outlineDirtyRef.current = true;
     setOutlineDraft(value);
@@ -560,6 +560,10 @@ function App() {
       setError("当前已有生成任务，请等待完成或先停止任务。");
       return;
     }
+    if (kind === "outline" && (serialOutlineLocked || outlineDirtyRef.current)) {
+      setError(serialOutlineLocked ? "本轮长篇仍可继续。请直接编辑大纲，或先结束本轮再生成新大纲。" : "请先保存大纲中的修改。");
+      return;
+    }
     jobSubmitting.current = true;
     setBusy(true);
     setError("");
@@ -623,9 +627,8 @@ function App() {
     const id = novel.id;
     setBusy(true);
     try {
-      const outline = JSON.parse(outlineDraft || outlineText);
-      if (!outline || typeof outline !== "object" || Array.isArray(outline))
-        throw new Error("大纲内容格式不正确。");
+      if (outlineError) throw new Error(outlineError);
+      const outline = outlineObject;
       const n = await api<Novel>(`/novels/${id}`, {
         method: "PATCH",
         body: JSON.stringify({ outline, title: outline.title || novel.title }),
@@ -805,6 +808,11 @@ function App() {
   };
   const saveSettings = async () => {
     const { base_url, has_api_key, transport, ...modelSettings } = settings;
+    const cap = modelSettings.output_token_cap;
+    if (cap && (!Number.isInteger(cap) || cap < 256 || cap > 18000)) {
+      setError("单次输出上限可留空，或填写 256 至 18,000 之间的整数。");
+      return;
+    }
     setBusy(true);
     try {
       const next = await api("/settings", {
@@ -1132,6 +1140,13 @@ function App() {
                   ))}
                 </datalist>
                 <div className="settings-grid">
+                  {settings.transport !== "claude_cli" && <div>
+                    <label htmlFor="output-cap">单次输出上限（可选，tokens）</label>
+                    <input id="output-cap" type="number" min="256" max="18000" step="1"
+                      value={settings.output_token_cap || ""} placeholder="默认由各环节分配"
+                      onChange={e => setSettings({ ...settings, output_token_cap: Number(e.target.value) })} />
+                    <p className="serial-subtle">接口限制输出时按供应商规格填写。过低可能截断规划，与正文字数目标分开设置。</p>
+                  </div>}
                   <div>
                     <label htmlFor="temperature">
                       {settings.transport === "claude_cli"
@@ -1187,6 +1202,7 @@ function App() {
                     />
                   </div>
                 </div>
+                <p className="serial-subtle">四个环节共用一组估算单价。若模型计价不同，请按更高单价预留额度。费用以供应商账单为准。</p>
                 <div className="save-settings">
                   <span>
                     {settings.transport === "claude_cli"
@@ -1771,7 +1787,7 @@ function App() {
                     />
                     <div className="section-toolbar">
                       <span>
-                        {novel.outline
+                        {serialOutlineLocked ? "连载中可直接编辑大纲。重新生成前请先结束本轮。" : novel.outline
                           ? "直接编辑书名、梗概和故事设定"
                           : "还没有大纲，输入要求后生成"}
                       </span>
@@ -1779,7 +1795,7 @@ function App() {
                         <button
                           className="button outline small"
                           onClick={saveOutline}
-                          disabled={!novel.outline}
+                          disabled={!novel.outline || !!outlineError || busy || activeJobs.length > 0}
                         >
                           保存修改
                         </button>
@@ -1790,7 +1806,7 @@ function App() {
                               instructions: outlinePrompt,
                             })
                           }
-                          disabled={busy || activeJobs.length > 0}
+                          disabled={busy || activeJobs.length > 0 || serialOutlineLocked || outlineDirtyRef.current}
                         >
                           <Sparkles size={15} />
                           生成大纲
@@ -1799,11 +1815,13 @@ function App() {
                     </div>
                     {novel.outline ? (
                       <>
+                        {outlineError && <p role="alert" className="studio-error">{outlineError} 请在下方「编辑完整大纲数据」中修正，原稿尚未更改。</p>}
                         <div className="outline-fields">
                           <div>
                             <label htmlFor="outline-title">书名</label>
                             <input
                               id="outline-title"
+                              disabled={!!outlineError}
                               value={outlineObject.title || ""}
                               onChange={(e) =>
                                 updateOutlineField("title", e.target.value)
@@ -1814,6 +1832,7 @@ function App() {
                             <label htmlFor="outline-synopsis">故事简介</label>
                             <textarea
                               id="outline-synopsis"
+                              disabled={!!outlineError}
                               value={outlineObject.synopsis || ""}
                               onChange={(e) =>
                                 updateOutlineField("synopsis", e.target.value)
@@ -1824,6 +1843,7 @@ function App() {
                             <label htmlFor="outline-world">世界观</label>
                             <textarea
                               id="outline-world"
+                              disabled={!!outlineError}
                               value={outlineObject.world || ""}
                               onChange={(e) =>
                                 updateOutlineField("world", e.target.value)
@@ -1834,6 +1854,7 @@ function App() {
                             <label htmlFor="outline-conflict">主线冲突</label>
                             <textarea
                               id="outline-conflict"
+                              disabled={!!outlineError}
                               value={outlineObject.main_conflict || ""}
                               onChange={(e) =>
                                 updateOutlineField(
@@ -1875,11 +1896,11 @@ function App() {
                           <textarea
                             aria-label="完整大纲 JSON"
                             className="outline-editor"
-                            value={outlineDraft || outlineText}
+                            value={rawOutline}
                             onChange={(e) => editOutline(e.target.value)}
                           />
                           <small>
-                            高级编辑使用 JSON 格式，保存前会校验结构。
+                            高级编辑使用 JSON 格式。长篇连载期间请保留分卷范围与伏笔编号，已写入正文的伏笔请在伏笔栏目补充。
                           </small>
                         </details>
                       </>

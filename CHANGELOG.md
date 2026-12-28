@@ -260,3 +260,13 @@
 - 修正 backend/app/length、worker、serial_plan、serial_worker、serial_api 的收官字数和人工改稿容量，整除时不再人为增补末章，最终正文不得短于目标。针对只读复核反馈，gateway 按调用预分配用量 ID 并逐次检查账单，迟到回执不能抵消新缺失。过短或过长的失效笔记经作者准确选择后跳过，保留原稿。前文失去埋线证据时收回回收提示并约束允许事件。provider 新增手动预览候选模型，临时密钥不落盘，限制接口及跨域复用。
 - App、ModelProvider、SerialStudio、PromptSource、copyText 支持保存前读模型、当前轮次的账单和笔记确认、复制所选副本及剪贴板降级。测试及验收涉及 backend/tests/test_provider.py、test_serial.py 与 scripts/serial_fixture.py、verify_serial_live.py、verify_provider_fixture.py。首次新增测试因 Windows 测试名过长和模拟模型错误回收而失败，修正后专项 62 通过，全量 199 通过、1 跳过、1 警告，前端 19 通过、生产构建通过。独立只读复核无发布阻断，并采用对账勾选与当前进度绑定的建议。
 - 写入时新改动待提交并在 152 隔离重建、实测、更新私有实例。未推送 Gitee 或 GitHub，未对外发布镜像。按用户选择仅模拟验收，模型网络、真实写作和实际费率由用户另行验证。
+
+
+## AINOVEL-SERIAL-20261228-04
+
+- 时间 2026-12-28T18:05:28.014587+08:00 Asia/Shanghai，Codex /root。
+- 关联 03。744c1db 已在 152 的 /opt/ainovel-verify 隔离执行 500 章 1,000,000 字、13 卷、65 个副本、500 条原句笔记、2,566 次模拟请求，83.8 秒，重启后 TXT 摘要不变。验证数据库并发、租约、模拟接口设置与 Linux 200 项回归通过。/opt/ainovel-serial 同镜像上线，5 个容器健康，入口仅 127.0.0.1:18110，短时单次登录和私有提示词数量复核通过。
+- 临时隔离 TLS 模拟接口经浏览器从空配置读取模型、保存并测试、两句创意生成、首章 2,000 字暂停、规划复制、再写到 4,000 字和带章名复制均通过。核对桌面和 320 至 390 像素窄屏。已退出浏览器、还原验证栈，临时测试材料待最终验证结束清理。旧版经独立库故障注入通过，6 章、6,000 字、36 次预留、35 次响应，限流、坏格式和缺少证据后能恢复。
+- backend/app 的 gateway、main、worker、serial_worker、serial_context、serial_plan、serial_api 及 frontend 的 App、ModelProvider、SerialStudio、serialPolicy、outlineEditor 增加单次输出上限、对不可重试的接口错误停止扣次、优先重写不合格末节、分模式调用估算、保护与同步作者已有大纲、过滤过早揭底、保护 JSON 编辑中的原稿。复核指出的老任务、已有作者结局、普通大纲重生成与重试覆盖问题已修订，复核后无阻断。
+- backend/tests/test_provider.py、test_serial.py 与 frontend/tests/serial-workbench.test.mjs 补充回归，scripts/serial_fixture.py、verify_serial_live.py 支持主动波动和逐章校验，新增 verify_serial_faults.py 复现故障。Windows 后端 235 通过、1 跳过、1 警告，前端 21 项和 pnpm build 通过。仅 POSIX 检查在本机跳过。
+- 本条写入时待本地提交构建候选版，待 152 同产物独立复测和更新私有实例。未推送、未公开发布，未触碰 188 或历史服务，未使用用户密钥或真实模型。

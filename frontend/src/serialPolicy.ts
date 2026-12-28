@@ -17,8 +17,20 @@ export function serialEstimate(totalWords: number, targetWords: number) {
   }
   const chapters = Math.ceil(totalWords / targetWords);
   if (chapters > 2_000) return null;
-  const suggestedCalls = serialBudget(chapters, targetWords, 0);
-  return { chapters, suggestedCalls };
+  // Mirror the server's evenly partitioned volumes and non-crossing arcs.
+  const volumes = Math.min(16, Math.ceil(chapters / 40));
+  let arcs = 0;
+  for (let i = 0; i < volumes; i++) {
+    const size = Math.floor(chapters * (i + 1) / volumes) - Math.floor(chapters * i / volumes);
+    arcs += Math.ceil(size / 8);
+  }
+  // No retries, edits or length drift. Each chapter needs an audit and a note.
+  const base = Math.floor(totalWords / chapters);
+  const longer = totalWords % chapters;
+  const writeCalls = (chapters - longer) * Math.ceil(base / 800) + longer * Math.ceil((base + 1) / 800);
+  const fullCalls = 1 + arcs + writeCalls + chapters * 2;
+  const trialCalls = 4 + Math.ceil(Math.ceil(totalWords / chapters) / 800);
+  return { chapters, volumes, arcs, fullCalls, trialCalls };
 }
 
 export function serialBudget(chapters: number, targetWords: number, mode: number, used = 0, existingLimit = 0) {

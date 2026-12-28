@@ -397,6 +397,9 @@ def test_final_chapter_under_total_is_never_published(client, novel, mock, monke
         db.get(Job, job["id"]).lease_until = now() - timedelta(seconds=1)
         db.commit()
     assert drain(client, job)["result"]["words"] == 2000
+    writes = [(data["section_id"], system) for purpose, data, system in mock if purpose == "write"]
+    assert [number for number, system in writes] == [1, 2, 3, 3]
+    assert "重新写末节" in writes[-1][1]
 
 
 def test_late_pricing_cannot_cover_a_later_missing_receipt(client, novel, mock, monkeypatch):
@@ -473,3 +476,209 @@ def test_resuming_after_edit_accepts_5500_word_final_chapter(client, novel, mock
     assert final["status"] == "succeeded"
     assert final["result"]["words"] == 10000
     assert final["result"]["last_length"]["target_words"] == 10000 - count_body_words(saved.json()["content"])
+
+
+def test_length_repair_preserves_prefix_even_across_budget_pause(client, novel, mock, monkeypatch):
+    job = start(client, novel, total_words=1600, target_words=1600, max_calls=5)
+    original = gateway.complete
+    def short(*args, **kwargs):
+        data = json.loads(original(*args, **kwargs))
+        if args[2] == "write" and data["scenes"][0]["id"] == 2:
+            data["scenes"][0]["content"] = "略短。"
+        return json.dumps(data, ensure_ascii=False)
+    monkeypatch.setattr(gateway, "complete", short)
+    paused = drain(client, job)
+    assert paused["status"] == "paused" and paused["result"]["saved_sections"] == 1
+    assert not client.get(prefix(novel) + "/chapters").json()
+    monkeypatch.setattr(gateway, "complete", original)
+    resume(client, job)
+    final = drain(client, job)
+    assert final["status"] == "succeeded" and final["result"]["words"] == 1600
+    assert [d["section_id"] for p, d, _ in mock if p == "write"] == [1, 2, 2]
+    assert final["result"]["calls_used"] == 8
+
+
+def test_non_retryable_invalid_parameters_stop_with_one_reservation(client, novel, mock, monkeypatch):
+    def rejected(*args, **kwargs):
+        raise ValueError("模型拒绝请求参数，请核对模型设置中的单次输出上限")
+    monkeypatch.setattr(gateway, "complete", rejected)
+    job = start(client, novel)
+    stopped = drain(client, job)
+    assert stopped["status"] == "failed" and stopped["result"]["calls_used"] == 1
+    assert "参数" in stopped["error"]
+    assert worker.claim_job() is None
+
+def test_outline_edits_take_priority_without_spoiling_future_volumes(client, novel, mock):
+    job = start(client, novel, total_words=41_000, pause_after=-1)
+    assert drain(client, job)["status"] == "paused"
+    path = prefix(novel)
+    outline = client.get(path).json()["outline"]
+    assert outline["title"] == novel["title"]
+    outline["world"] = "每次开闸都会带走一段记忆。"
+    outline["ending"] = "最后的闸门在火山岛。"
+    outline["style"]["voice"] = "第一人称回忆录。"
+    outline["volumes"][1]["summary"] = "秘密航标在天空。"
+    outline["threads"][0]["payoff"] = "潮痕暗藏地图。"
+    assert client.patch(path, json={"outline": outline}).status_code == 200
+    resume(client, job, refresh_context=True, pause_after=1)
+    assert drain(client, job)["current"] == 1
+    for _, spec, _ in mock:
+        if not spec.get("context") or spec.get("stage") == "book_plan":
+            continue
+        ctx = spec["context"]
+        assert ctx["world"] == outline["world"] and ctx["style"]["voice"] == outline["style"]["voice"]
+        assert not ctx["author_outline"]
+        assert "planned_ending" not in ctx
+        packet = json.dumps(ctx, ensure_ascii=False)
+        assert all(secret not in packet for secret in (outline["ending"], outline["volumes"][1]["summary"],
+                                                       outline["threads"][0]["payoff"]))
+    progress = client.get(path + "/serial").json()
+    assert progress["plan"] == outline and progress["threads"][0]["status"] == "planted"
+    assert "_created_outline" not in progress["job"]["result"]
+    outline["threads"][0]["plant"] = 5
+    assert client.patch(path, json={"outline": outline}).status_code == 200
+    rejected = client.post(f"/api/jobs/{job['id']}/resume", json=resume_body(client, job, refresh_context=True))
+    assert rejected.status_code == 409 and "自动伏笔" in rejected.text
+    assert client.get(path + "/serial").json()["plan"]["threads"][0]["plant"] == 1
+    assert len(client.get(path + "/chapters").json()) == 1
+
+
+def test_revised_ending_reaches_final_volume(client, novel, mock):
+    job = start(client, novel, pause_after=-1)
+    assert drain(client, job)["status"] == "paused"
+    path = prefix(novel)
+    outline = client.get(path).json()["outline"]
+    outline["ending"] = "她为海港留下一艘木船。"
+    assert client.patch(path, json={"outline": outline}).status_code == 200
+    resume(client, job, refresh_context=True)
+    assert drain(client, job)["status"] == "succeeded"
+    assert all(data["context"]["planned_ending"] == outline["ending"] for role, data, _ in mock if role == "write")
+
+
+def test_retains_preexisting_author_outline_and_uses_its_world(client, novel, mock):
+    path = prefix(novel)
+    earlier = {"world": "没有人能重返旧大陆。", "ending": "旧世界坍塌。", "volumes": [{"title": "旧稿"}]}
+    assert client.patch(path, json={"outline": earlier}).status_code == 200
+    job = start(client, novel, total_words=41_000, pause_after=1)
+    assert drain(client, job)["current"] == 1
+    assert mock[0][1]["context"]["author_outline"] == earlier
+    assert client.get(path).json()["outline"] == earlier
+    ctx = next(data["context"] for role, data, _ in mock if role == "write")
+    assert ctx["world"] == earlier["world"] and not ctx["author_outline"] and "planned_ending" not in ctx
+
+
+@pytest.mark.parametrize("key, bad_value", [("threads", None), ("threads", [{"id": "F2"}]),
+                                               ("volumes", []), ("world", []), ("title", None)])
+def test_malformed_outline_refresh_returns_actionable_conflict(client, novel, mock, key, bad_value):
+    job = start(client, novel, pause_after=-1)
+    assert drain(client, job)["status"] == "paused"
+    path = prefix(novel)
+    outline = client.get(path).json()["outline"]
+    outline[key] = bad_value
+    assert client.patch(path, json={"outline": outline}).status_code == 200
+    rejected = client.post(f"/api/jobs/{job['id']}/resume", json=resume_body(client, job, refresh_context=True))
+    assert rejected.status_code == 409 and "同步本轮大纲" in rejected.text
+    assert len(mock) == 1
+
+
+def test_varied_fixture_only_injects_one_short_last_scene():
+    spec = {"context": {"title": "模拟波动验收 · 雾港", "chapter_number": 37},
+            "section_id": 3, "section_count": 3, "section_target_words": 667}
+    def size(guide):
+        result = fixture.answer(json.dumps(spec), guide)
+        return len(json.loads(result)["scenes"][0]["content"])
+    assert size("") == 100
+    assert size("重新写末节") == 667
+    spec["context"]["title"] = "普通模拟验收"
+    assert size("") == 667
+
+@pytest.mark.parametrize("legacy", [False, True])
+@pytest.mark.parametrize("independent", [False, True])
+def test_edited_outline_resume_across_generations(client, novel, mock, legacy, independent):
+    path = prefix(novel)
+    if independent:
+        earlier = {"synopsis": "海港循环。", "ending": "旧城市坍塌。",
+                   "volumes": [{"title": "旧稿", "summary": "原先的结局。"}]}
+        if legacy:
+            earlier["volumes"][0].update(start=1, end=3, number=1)
+            earlier.update(style={"voice": "自编口吻"}, threads=[{"id": "作者伏笔"}])
+        assert client.patch(path, json={"outline": earlier}).status_code == 200
+    job = start(client, novel, pause_after=1)
+    assert drain(client, job)["current"] == 1
+    if legacy:
+        with Session() as db:
+            record = db.get(Job, job["id"])
+            record.result = {k: v for k, v in record.result.items() if k not in ("_created_outline", "_outline_parts")}
+            db.commit()
+    outline = client.get(path).json()["outline"]
+    outline["ending"] = "救生船上只有一只猫。"
+    outline["volumes"][0].update(title="潮汐后的第一天", summary="她在大雾中听见猫叫。")
+    assert client.patch(path, json={"outline": outline}).status_code == 200
+    resume(client, job, refresh_context=True)
+    assert drain(client, job)["status"] == "succeeded"
+    ctx = [data["context"] for role, data, _ in mock if role == "write"][-1]
+    assert ctx["planned_ending"] == outline["ending"]
+    assert ctx["volume"]["summary"] == outline["volumes"][0]["summary"]
+    assert ctx["volume"]["title"] == outline["volumes"][0]["title"]
+    assert client.get(path).json()["outline"] == outline
+
+
+def test_serial_protects_outline_from_manual_generation_and_retry(client, novel, mock):
+    path = prefix(novel)
+    with Session() as db:
+        previous = Job(novel_id=novel["id"], kind="outline", status="failed")
+        db.add(previous)
+        db.flush()
+        previous_id = previous.id
+        db.commit()
+    job = start(client, novel, pause_after=-1)
+    assert drain(client, job)["status"] == "paused"
+    assert client.post(path + "/jobs", json={"kind": "outline"}).status_code == 409
+    assert client.post(f"/api/jobs/{previous_id}/retry").status_code == 409
+    assert len(mock) == 1
+    assert client.post(f"/api/jobs/{job['id']}/finish").status_code == 200
+    assert client.post(path + "/jobs", json={"kind": "outline"}).status_code == 200
+
+
+def test_refuse_unmapped_author_volume_change_before_any_call(client, novel, mock):
+    path = prefix(novel)
+    outline = {"volumes": [{"title": "原卷"}]}
+    assert client.patch(path, json={"outline": outline}).status_code == 200
+    job = start(client, novel, pause_after=-1)
+    assert drain(client, job)["status"] == "paused"
+    assert client.patch(path, json={"outline": {"volumes": [{"title": "新卷"}, {"title": "续卷"}]}}).status_code == 200
+    r = client.post(f"/api/jobs/{job['id']}/resume", json=resume_body(client, job, refresh_context=True))
+    assert r.status_code == 409 and "卷数" in r.json()["detail"]
+    assert len(mock) == 1
+    assert client.patch(path, json={"outline": outline}).status_code == 200
+    resume(client, job, refresh_context=True)
+    assert drain(client, job)["status"] == "succeeded"
+
+def test_author_supplied_ending_and_volume_survive_planner_and_are_scoped_to_this_round(client, novel, mock):
+    path = prefix(novel)
+    earlier = {"world": "港口只有冬天。", "ending": "海边种满落叶松。",
+               "volumes": [{"title": "原卷", "summary": "她在远海找到松果。"}]}
+    assert client.patch(path, json={"outline": earlier}).status_code == 200
+    job = start(client, novel)
+    assert drain(client, job)["status"] == "succeeded"
+    for role, data, _ in mock:
+        if role == "write":
+            ctx = data["context"]
+            assert ctx["planned_ending"] == earlier["ending"]
+            assert ctx["volume"]["summary"] == earlier["volumes"][0]["summary"]
+    assert client.get(path).json()["outline"] == earlier
+
+
+def test_new_round_does_not_repeat_previous_ending(client, novel, mock):
+    path = prefix(novel)
+    first = start(client, novel, pause_after=-1)
+    assert drain(client, first)["status"] == "paused"
+    outline = client.get(path).json()["outline"]
+    outline["ending"] = "上部的结局不应再次指定。"
+    assert client.patch(path, json={"outline": outline}).status_code == 200
+    resume(client, first, refresh_context=True)
+    assert drain(client, first)["status"] == "succeeded"
+    second = start(client, novel, idempotency_key="next-book")
+    assert drain(client, second)["status"] == "succeeded"
+    ctx = [data["context"] for role, data, _ in mock if role == "write"][-1]
+    assert ctx["planned_ending"] != outline["ending"]

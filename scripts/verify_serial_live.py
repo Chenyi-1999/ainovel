@@ -26,6 +26,7 @@ def main():
     parser.add_argument("--state", type=Path, required=True)
     parser.add_argument("--total", default=1_000_000, type=int)
     parser.add_argument("--target", default=2000, type=int)
+    parser.add_argument("--varied", action="store_true", help="Vary section lengths and inject short scenes")
     parser.add_argument("--start-only", action="store_true")
     parser.add_argument("--restart-check", action="store_true")
     parser.add_argument("--check-only", action="store_true")
@@ -48,8 +49,9 @@ def main():
         raise SystemExit("Refusing to send material to a non-fixture provider")
     if not args.state.exists():
         assert not args.check_only and not args.restart_check
+        prefix = "模拟波动验收" if args.varied else "模拟验收"
         book = checked(c, "POST", base + "/novels", json={
-            "title": f"模拟验收 · 雾港{args.total}字", "genre": "航海悬疑",
+            "title": f"{prefix} · 雾港{args.total}字", "genre": "航海悬疑",
             "premise": "雾港被困在同一天的潮汐里，一位记录员试图救出最后一艘船。"}).json()
         path = "/novels/" + book["id"]
         request = {"total_words": args.total, "target_words": args.target,
@@ -59,7 +61,7 @@ def main():
         duplicate = checked(c, "POST", base + path + "/serial", json=request).json()
         assert job["id"] == duplicate["id"]
         state = {"novel_id": book["id"], "job_id": job["id"], "started": time.time(),
-                 "total": args.total, "target": args.target}
+                 "total": args.total, "target": args.target, "varied": args.varied}
         with args.state.open("x", encoding="utf8") as stream:
             json.dump(state, stream)
     else:
@@ -129,9 +131,24 @@ def main():
         assert all(item["quote"] in ch["content"] for item in [*note["states"], *note["events"]])
     actual_lengths = [chars(ch["content"]) for ch in chapters]
     words = sum(actual_lengths)
-    # This fixture follows each assigned section length exactly. A regular
-    # million-word run must no longer pad the last chapter to absorb tolerance.
-    if state["total"] % state["target"] == 0:
+    # Check every decision independently, including any accumulated shortfall.
+    written, expected_calls = 0, 1 + len(arcs)
+    for index, actual in enumerate(actual_lengths):
+        remaining = len(actual_lengths) - index
+        gap = state["total"] - written
+        minimum = max(0, gap - 5400 * (remaining - 1))
+        target = min(6000, max(300, (gap + remaining - 1) // remaining, minimum))
+        assert max(minimum, (target * 9 + 9) // 10) <= actual <= target * 11 // 10
+        expected_calls += min(8, (target + 799) // 800) + 2
+        written += actual
+    extra_calls = job["result"]["calls_used"] - expected_calls
+    if state.get("varied"):
+        if len(actual_lengths) >= 10:
+            assert len(set(actual_lengths)) >= 4
+        if state["total"] == 1_000_000 and state["target"] == 2000:
+            # Only the omitted ending and its audit should be repeated.
+            assert extra_calls == 2 * (len(actual_lengths) // 37), extra_calls
+    elif state["total"] % state["target"] == 0:
         assert all(length == state["target"] for length in actual_lengths)
     assert not any(k.startswith("_") for k in job["result"])
     assert words == job["result"]["words"] and words >= state["total"]
@@ -145,6 +162,8 @@ def main():
     usage = get(path + "/usage")
     assert usage["requests"] == job["result"]["calls_used"]
     print(json.dumps({"passed": True, "simulation": True, "chapters": len(chapters), "actual_words": words,
+                      "varied": state.get("varied", False), "extra_calls": extra_calls,
+                      "distinct_lengths": len(set(actual_lengths)),
                       "shortest": min(actual_lengths), "longest": max(actual_lengths),
                       "volume_count": len(progress["plan"]["volumes"]), "notes": len(notes), "arcs": len(arcs),
                       "milestones": sum(bool(note["milestone"]) for note in notes),

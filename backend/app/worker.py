@@ -141,6 +141,10 @@ def write_chapter(job, ctx, number, *, target=None, staged=None, reserve=None, o
             role += ("严格落实 current_beat 的行动与后果，按 style 的声音、节奏和对话写作。"
                      "跨章笔记只用于连续性，不能把未发生的计划或秘密写成人物已知。"
                      "不要重复前文解释，避免照抄最近章节和样例。")
+            if staged.get("repair_last") and index == count:
+                role += (f"上次审读后篇幅仍未达标。已保留前面各节，重新写末节，"
+                         f"补足行动与后果。末节自身应在 {max(1, minimum-generated_words)} 至 "
+                         f"{maximum-generated_words} 字之间，尽量写到 {budget} 字。")
             if finale:
                 role += "这是全书收官章，兑现主线与应回收伏笔，表现选择的代价，最后一节明确完结，无新悬念。"
         local_contract = (f"当前仅写第 {index} 节，本节目标 {budget} 字。已生成 {generated_words} 字，"

@@ -11,7 +11,7 @@ from .length import count_body_words, require_word_range
 from .serial_api import job_spend, stop, topology_matches
 from .serial_context import make_context
 from .serial_plan import (ARC_GUIDE, NOTE_GUIDE, PLAN_GUIDE, allowed_events, chapter_minimum, chapter_target, check_repetition,
-                          checked_arc, checked_note, checked_plan, new_threads, packed, volume_ranges)
+                          checked_arc, checked_note, checked_plan, initial_author_plan, new_threads, outline_parts, packed, volume_ranges)
 from .worker import JSON_SYSTEM, Cancelled, Superseded, lock_job, write_chapter
 
 
@@ -65,6 +65,20 @@ def yield_queue(live, phase):
         stop(live, "paused", "已达到本轮调用上限，请核对用量并增加累计上限后继续")
 
 
+def repairable_prefix(staged):
+    """Preserve a usable opening for one targeted length repair after the audit."""
+    sections = staged.get("scenes", [])
+    budgets = staged.get("budgets", [])
+    if len(sections) < 2 or len(sections) != len(budgets):
+        return {}
+    deficit = staged["target"] - sum(count_body_words(s) for s in sections[:-1])
+    # Rewriting one short closing scene cannot fix an oversized opening or
+    # substitute for several missing scenes. Re-plan the chapter in that case.
+    if not 200 <= deficit <= 1600:
+        return {}
+    return {**staged, "scenes": sections[:-1], "budgets": budgets[:-1], "repair_last": True}
+
+
 def handle_failure(db, live, exc):
     # Retry only a bounded set of failures. Never return raw provider/ORM diagnostics.
     attempt = live.result.get("attempt", 0)
@@ -79,9 +93,13 @@ def handle_failure(db, live, exc):
                                      "章节正文字数", "连续性笔记", "本章包含重复", "本章与近期", "检测到较长",
                                      "模型返回重复", "模型返回不完整", "审稿修订", "本章分节过长", "本章含不可保存字符"))
     if message.startswith(("章节正文字数", "本章包含重复", "本章与近期", "检测到较长", "本章分节过长", "本章含不可保存字符")):
-        # An invalid whole draft cannot be replayed indefinitely as the next draft.
-        db.get(SerialRun, live.id).staging = {}
-        live.result = {**live.result, "saved_sections": 0, "review_ready": False}
+        run = db.get(SerialRun, live.id)
+        keep = (repairable_prefix(run.staging)
+                if attempt == 0 and message.startswith("章节正文字数") else {})
+        run.staging = keep
+        if keep:
+            message += " 已保留前面分节，仅重写末节并重新审读。"
+        live.result = {**live.result, "saved_sections": len(keep.get("scenes", [])), "review_ready": False}
     if (transient or repairable) and attempt < 2 and live.result["calls_used"] < live.payload["max_calls"]:
         delay = (20 if transient else 2) * (attempt + 1)
         live.status, live.owner_token = "pending", ""
@@ -118,15 +136,22 @@ def plan_book(job, ctx):
         book = db.get(Novel, job.novel_id)
         if book.context_revision != run.context_revision or not topology_matches(db, live):
             raise ValueError("资料已更改，请刷新创作资料")
-        run.plan, run.threads = plan, new_threads(plan)
         if book.title in ("", "未命名小说"):
             book.title = plan["title"]
-        if not book.outline:
+        else:
+            plan["title"] = book.title
+        created_outline = not book.outline
+        if not created_outline:
+            plan = initial_author_plan(plan, book.outline)
+        run.plan, run.threads = plan, new_threads(plan)
+        if created_outline:
             book.outline = plan
             book.planned_chapters = max(book.planned_chapters if start > 1 else 0, start + live.count - 1)
         book.context_revision += 1
         run.context_revision = book.context_revision
-        live.result = {**live.result, "plan_ready": True, "phase": "全书规划已生成", "attempt": 0}
+        live.result = {**live.result, "plan_ready": True, "_created_outline": created_outline,
+                       "_outline_parts": outline_parts(book.outline) if not created_outline else {},
+                       "phase": "全书规划已生成", "attempt": 0}
         if run.pause_at == -1:
             stop(live, "paused", "规划已完成。核对风格、分卷和伏笔后可继续写作。")
         else:

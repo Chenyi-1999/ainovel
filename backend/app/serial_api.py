@@ -13,7 +13,8 @@ from .db import Chapter, Job, Novel, SerialArc, SerialNote, SerialRun, Usage, no
 from .dependencies import database
 from .length import count_body_words
 from .prompts import selected_snapshot
-from .serial_plan import advance_threads, new_threads
+from .serial_plan import (advance_threads, edited_author_plan, edited_plan, initial_author_plan, linked_outline,
+                          new_threads, outline_parts)
 from .services import assert_idle, get_or_404, wake_worker
 from .story import fingerprint
 
@@ -247,6 +248,24 @@ def refresh_progress(db, job, run, book):
     run.staging = {}
     first = job.result["start_number"]
     next_number = first + job.current
+    if run.plan:
+        linked = job.result.get("_created_outline")
+        if linked is None:
+            linked = linked_outline(run.plan, book.outline)
+        try:
+            if linked:
+                run.plan = edited_plan(run.plan, book.outline, first, job.count, job.current)
+            else:
+                previous = job.result.get("_outline_parts")
+                if previous is None:
+                    # No outline fingerprint was stored in earlier schema-3 runs.
+                    run.plan = initial_author_plan(run.plan, book.outline)
+                else:
+                    run.plan = edited_author_plan(run.plan, book.outline, previous)
+            job.result = {**job.result, "_created_outline": linked,
+                          "_outline_parts": {} if linked else outline_parts(book.outline)}
+        except ValueError as exc:
+            raise HTTPException(409, f"无法同步本轮大纲。{exc}，或结束本轮重新规划") from None
     db.execute(update(SerialArc).where(SerialArc.job_id == job.id,
         SerialArc.end >= next_number).values(stale=True))
     rows = db.execute(select(SerialNote.number, SerialNote.words, SerialNote.stale,

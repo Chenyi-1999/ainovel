@@ -171,11 +171,14 @@ export default function SerialStudio({
   const plan = detailMatches ? details?.plan : undefined;
   const currentArc = detailMatches ? details?.arc ?? null : null;
   const estimate = serialEstimate(Number(totalWords), Number(targetWords));
-  const suggestedBudget = estimate ? serialBudget(estimate.chapters, Number(targetWords), pauseAfter) : null;
+  const refreshCount = Math.max(0, (details?.stale_notes ?? 0) - (details?.unavailable_notes?.length ?? 0));
+  const estimatedNow = estimate ? refreshCount + (pauseAfter < 0 ? 1 : pauseAfter === 1 ? estimate.trialCalls : estimate.fullCalls) : 0;
+  const suggestedBudget = estimate
+    ? Math.min(50_000, refreshCount + serialBudget(estimate.chapters, Number(targetWords), pauseAfter)) : null;
   const budgetInput = maxCalls ?? (suggestedBudget === null ? "" : String(suggestedBudget));
   const minimumResumeBudget = Math.max(budget, callsUsed + 1, 1);
   const resumeInput = resumeCalls ?? String(serialBudget(Math.max(1, count - completed),
-    job?.payload?.target_words ?? 2000, resumeMode, callsUsed, budget));
+    job?.payload?.target_words ?? 2000, resumeMode, callsUsed + refreshCount, budget));
   const hasUnsavedDraft = dirty || outlineDirty;
   const arcs = detailMatches ? [...new Map([...details.arcs, ...pastArcs].map(a => [a.start, a])).values()]
     .sort((a, b) => b.start - a.start) : [];
@@ -188,7 +191,6 @@ export default function SerialStudio({
   const acceptUnpriced = !!needsApproval && acceptedBilling === billingSignature;
   const unavailable = details?.unavailable_notes ?? [];
   const skipSignature = [jobId, job?.updated_at, ...unavailable].join("/");
-  const refreshCount = Math.max(0, (details?.stale_notes ?? 0) - unavailable.length);
   const requiresSkip = !!unavailable.length && !(paused && details?.skips_confirmed);
   const skipBlocked = requiresSkip && acceptedSkips !== skipSignature;
   const limitMet = !!nextLimit && Number(nextLimit) <= (spend?.estimated ?? 0);
@@ -459,8 +461,11 @@ export default function SerialStudio({
           onChange={e => setMaxCalls(e.target.value)} required aria-describedby="serial-budget-help" /></label>
         <div id="serial-budget-help">
           {estimate ? <>
-            <b>计划 {n(estimate.chapters)} 章 · 全书估算 {n(estimate.suggestedCalls)} 次</b>
-            <p>当前模式建议 {n(suggestedBudget ?? 0)} 次。达到上限会暂停，可提高上限续写。实际费用以供应商账单为准。</p>
+            <b>计划 {n(estimate.chapters)} 章 · {n(estimate.volumes)} 卷 · {n(estimate.arcs)} 个副本</b>
+            <p>本次预计 {n(estimatedNow)} 次，含重试余量的建议上限为 {n(suggestedBudget ?? 0)} 次。
+              全书基础流程约 {n(estimate.fullCalls)} 次，篇幅调整、刷新记忆和重试会影响实际用量。</p>
+            {callLimit(budgetInput) && Number(budgetInput) < estimatedNow &&
+              <p className="studio-callout">当前额度可能在本次写完前用尽。届时自动暂停，可提高累计上限续写。</p>}
             {maxCalls !== null && <button className="text-button" type="button" onClick={() => setMaxCalls(null)}>采用建议上限</button>}
           </> : <p>目标为 1,000–3,000,000 字，建议每章 500–5,000 字，单轮最多 2,000 章。</p>}
         </div>
