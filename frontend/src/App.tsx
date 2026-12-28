@@ -1,4 +1,4 @@
-import { readOutline } from "./outlineEditor";
+import { hasOutline, outlineGuard, readOutline } from "./outlineEditor";
 import { copyToClipboard } from "./copyText";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
@@ -377,7 +377,18 @@ function App() {
   );
   const activeJobs = jobs.filter(j => isActiveJob(j.status));
   const editingLocked = activeJobs.length > 0;
-  const serialOutlineLocked = jobs.some(job => job.kind === "serial" && job.result?.plan_ready && isResumableSerial(job.status));
+  const resumableRun = jobs.find(job => job.kind === "serial" && isResumableSerial(job.status));
+  const outlineBlock = outlineGuard(!!resumableRun?.result?.plan_ready, outlineDirtyRef.current);
+  const hasExistingOutline = hasOutline(novel?.outline);
+  const allowOutlineGeneration = () => {
+    if (outlineBlock) {
+      setError(outlineBlock);
+      return false;
+    }
+    return !hasExistingOutline || confirm("生成成功后会替换现在的大纲。请先保留需要的内容，确认重新生成吗？");
+  };
+  const allowManualAppend = () => !resumableRun ||
+    confirm("另行新增章节后，当前长篇将无法直接续跑。要接着自动写，请取消并在「长篇连载」中继续。仍要单独新增章节吗？");
   const editorLocked = editingLocked || chapterLoading || busy;
   const filteredChapters = useMemo(() => filterChapterDirectory(chapters, chapterSearch), [chapters, chapterSearch]);
   const pageSize = 60;
@@ -521,7 +532,7 @@ function App() {
     }
   };
   const newBlankChapter = async () => {
-    if (!novel || editorLocked || busy) return;
+    if (!novel || editorLocked || busy || !allowManualAppend()) return;
     setBusy(true);
     setError("");
     try {
@@ -560,10 +571,8 @@ function App() {
       setError("当前已有生成任务，请等待完成或先停止任务。");
       return;
     }
-    if (kind === "outline" && (serialOutlineLocked || outlineDirtyRef.current)) {
-      setError(serialOutlineLocked ? "本轮长篇仍可继续。请直接编辑大纲，或先结束本轮再生成新大纲。" : "请先保存大纲中的修改。");
-      return;
-    }
+    if (kind === "outline" && !allowOutlineGeneration()) return;
+    if (kind === "write" && !allowManualAppend()) return;
     jobSubmitting.current = true;
     setBusy(true);
     setError("");
@@ -730,6 +739,11 @@ function App() {
   };
   const jobAction = async (id: string, action: string) => {
     const book = novelIdRef.current;
+    if (action === "retry") {
+      const kind = jobs.find(item => item.id === id)?.kind;
+      if (kind === "outline" && !allowOutlineGeneration()) return;
+      if (kind === "write" && !allowManualAppend()) return;
+    }
     try {
       const j = await api<Job>(`/jobs/${id}/${action}`, { method: "POST" });
       if (novelIdRef.current === book) updateJob(j);
@@ -783,8 +797,14 @@ function App() {
       setSelection("");
       setPage("manuscript");
     } else if (job.kind === "outline" && job.result) {
-      setNovel((v) => (v ? { ...v, outline: job.result } : v));
-      editOutline(JSON.stringify(job.result, null, 2));
+      if (outlineBlock) {
+        setError(outlineBlock);
+        return;
+      }
+      if (JSON.stringify(job.result) !== JSON.stringify(novel?.outline)) {
+        editOutline(JSON.stringify(job.result, null, 2));
+        setNotice("正在查看历史大纲。保存修改可替换当前大纲，撤销可返回当前版本。");
+      }
       setPage("outline");
     }
   };
@@ -1225,7 +1245,7 @@ function App() {
             {page === "settings" ? null : page === "prompts" ? (
               <PromptLibrary api={api} novelId={novel?.id} onChanged={() => refreshPrompts().catch(e => setError(e.message))} />
             ) : page === "skills" ? (
-              <SkillLibrary api={api} novelId={novel?.id} chapters={chapters} chapterId={chapter?.id} prompts={prompts} busy={busy || activeJobs.length > 0} targetWords={targetWords} onTargetWordsChange={setTargetWords} onRun={createJob} />
+              <SkillLibrary api={api} outlineBlock={outlineBlock} novelId={novel?.id} chapters={chapters} chapterId={chapter?.id} prompts={prompts} busy={busy || activeJobs.length > 0} targetWords={targetWords} onTargetWordsChange={setTargetWords} onRun={createJob} />
             ) : !novel ? (
               <section className="welcome-panel">
                 <div className="welcome-copy">
@@ -1358,23 +1378,17 @@ function App() {
                       导出
                     </button>
                     {(page === "manuscript" || page === "outline") && promptSelector(page === "outline" ? "outline" : "write")}
-                    {(page === "manuscript" || page === "outline") && <button
+                    {page === "manuscript" && <button
                       className="button primary"
-                      onClick={() =>
-                        page === "outline"
-                          ? createJob("outline", {
-                              instructions: outlinePrompt,
-                            })
-                          : createJob("write", {
-                              count: Number(chapterCount) || 1,
-                              instructions,
-                              target_words: Number(targetWords) || 1800,
-                            })
-                      }
-                      disabled={busy || activeJobs.length > 0}
+                      onClick={() => createJob("write", {
+                        count: Number(chapterCount) || 1,
+                        instructions,
+                        target_words: Number(targetWords) || 1800,
+                      })}
+                      disabled={busy || editingLocked}
                     >
                       <WandSparkles size={16} />
-                      {page === "outline" ? "生成大纲" : "写下一章"}
+                      写下一章
                     </button>}
                   </div>
                 </div>
@@ -1787,15 +1801,26 @@ function App() {
                     />
                     <div className="section-toolbar">
                       <span>
-                        {serialOutlineLocked ? "连载中可直接编辑大纲。重新生成前请先结束本轮。" : novel.outline
+                        {outlineBlock || (hasExistingOutline
                           ? "直接编辑书名、梗概和故事设定"
-                          : "还没有大纲，输入要求后生成"}
+                          : "还没有大纲，输入要求后生成")}
                       </span>
                       <div>
+                        {outlineDirtyRef.current && <button
+                          className="button soft small"
+                          disabled={busy}
+                          onClick={() => {
+                            if (!confirm("放弃尚未保存的大纲修改，恢复到上次保存的版本吗？")) return;
+                            outlineDirtyRef.current = false;
+                            setOutlineDraft(outlineText);
+                            setNotice("已恢复上次保存的大纲。");
+                            setError("");
+                          }}
+                        >撤销修改</button>}
                         <button
                           className="button outline small"
                           onClick={saveOutline}
-                          disabled={!novel.outline || !!outlineError || busy || activeJobs.length > 0}
+                          disabled={!outlineDirtyRef.current || !!outlineError || busy || editingLocked}
                         >
                           保存修改
                         </button>
@@ -1806,7 +1831,7 @@ function App() {
                               instructions: outlinePrompt,
                             })
                           }
-                          disabled={busy || activeJobs.length > 0 || serialOutlineLocked || outlineDirtyRef.current}
+                          disabled={busy || editingLocked || !!outlineBlock}
                         >
                           <Sparkles size={15} />
                           生成大纲
@@ -1913,7 +1938,7 @@ function App() {
                       </div>
                     )}
                     <p className="help-note">
-                      修改内容后选择“保存修改”。重新生成只会产生新建议，保存后才会更新现有大纲。
+                      手动修改后请选择「保存修改」。重新生成成功后会直接替换现有大纲。
                     </p>
                   </section>
                 )}
@@ -1980,6 +2005,8 @@ function App() {
                                   j.kind === "outline") && (
                                   <button
                                     className="button outline small"
+                                    disabled={j.kind === "outline" && (!!outlineBlock || busy || editingLocked)}
+                                    title={j.kind === "outline" && outlineBlock ? outlineBlock : undefined}
                                     onClick={() => applyJobResult(j)}
                                   >
                                     查看结果
@@ -1997,6 +2024,8 @@ function App() {
                               {j.kind !== "serial" && j.status === "failed" && (
                                 <button
                                   className="button outline small"
+                                  disabled={busy || editingLocked || (j.kind === "outline" && !!outlineBlock)}
+                                  title={j.kind === "outline" && outlineBlock ? outlineBlock : undefined}
                                   onClick={() => jobAction(j.id, "retry")}
                                 >
                                   <RefreshCw size={14} />

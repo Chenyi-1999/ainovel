@@ -1220,6 +1220,7 @@ select {
 }
 .section-toolbar > div {
   display: flex;
+  flex-wrap: wrap;
   gap: 8px;
 }
 .outline-editor {

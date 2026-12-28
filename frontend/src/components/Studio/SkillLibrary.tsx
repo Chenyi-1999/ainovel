@@ -5,7 +5,7 @@ import { Api, Chapter, Empty, Feedback, Header, Prompt, taskNames, useOperation 
 type Skill = { id: string; name: string; description: string; job_kind: string; inputs: any; outputs: any; steps: any[]; max_calls: number; permissions: string[]; requires_review: boolean };
 const inputNames: Record<string, string> = { novel: '当前作品', instructions: '附加指令', chapter: '目标章节', count: '章节数', target_words: '每章字数', selection: '待改写原文', outline: '可编辑大纲', draft_chapters: '章节草稿', rewrite_proposal: '待审核改写', report: '审稿报告', memory_candidates: '待审核记忆候选' };
 const describe = (value: any): string => Array.isArray(value) ? value.map(describe).join('、') : typeof value === 'string' ? inputNames[value] || value : JSON.stringify(value);
-export default function SkillLibrary({ api, novelId, chapters, chapterId, prompts, busy: jobBusy, targetWords, onTargetWordsChange, onRun }: { api: Api; novelId?: string; chapters: Chapter[]; chapterId?: string; prompts: Prompt[]; busy: boolean; targetWords: string; onTargetWordsChange: (value: string) => void; onRun: (kind: string, payload: any) => void }) {
+export default function SkillLibrary({ api, outlineBlock, novelId, chapters, chapterId, prompts, busy: jobBusy, targetWords, onTargetWordsChange, onRun }: { api: Api; outlineBlock?: string; novelId?: string; chapters: Chapter[]; chapterId?: string; prompts: Prompt[]; busy: boolean; targetWords: string; onTargetWordsChange: (value: string) => void; onRun: (kind: string, payload: any) => void }) {
   const [skills, setSkills] = useState<Skill[]>([]);
   const [selected, setSelected] = useState('outline');
   const [instructions, setInstructions] = useState('');
@@ -69,12 +69,12 @@ export default function SkillLibrary({ api, novelId, chapters, chapterId, prompt
           className="studio-fields"
           onSubmit={e => {
             e.preventDefault();
-            if (!novelId || !Object.prototype.hasOwnProperty.call(taskNames, kind) || (chapterRequired && !target)) return;
+            if ((kind === "outline" && outlineBlock) || !novelId || !Object.prototype.hasOwnProperty.call(taskNames, kind) || (chapterRequired && !target)) return;
             const selectedTemplate = matchingPrompts(prompts, kind, novelId).find(p => p.id === template);
             onRun(kind, { skill_id: skill.id, prompt_template_id: selectedTemplate?.id || null, instructions, target_words: Number(targetWords) || 1800, count, ...(chapterRequired ? { chapter_id: target } : {}), ...(kind === 'rewrite' ? { selection } : {}) });
           }}>
           <p className="studio-callout">点击执行会调用已配置的模型并计入用量。{kind === 'confirm' && '只提取候选；请到故事记忆中审核、编辑并采纳后定稿。'}{kind === 'rewrite' && '改写结果需在正文编辑页查看后替换。'}
-          </p>{!novelId && <p className="studio-error">请先从书架选择一部作品。</p>
+          </p>{kind === "outline" && outlineBlock && <p className="studio-callout">{outlineBlock}</p>}{!novelId && <p className="studio-error">请先从书架选择一部作品。</p>
           }{chapterRequired && <label>目标章节<select required value={target} onChange={e => setTarget(e.target.value)}>
             <option value="">选择章节</option>{chapters.map(c =>
               <option key={c.id} value={c.id}>第 {c.number} 章 · {c.title}
@@ -124,7 +124,7 @@ export default function SkillLibrary({ api, novelId, chapters, chapterId, prompt
           </label>
           <button
             className="button primary"
-            disabled={jobBusy || !novelId || (chapterRequired && !target) || (kind === 'rewrite' && !selection.trim())}>使用模型执行 · {taskNames[kind]}
+            disabled={jobBusy || !novelId || (kind === "outline" && !!outlineBlock) || (chapterRequired && !target) || (kind === 'rewrite' && !selection.trim())}>使用模型执行 · {taskNames[kind]}
           </button>
         </form>
       </div>

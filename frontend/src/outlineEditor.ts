@@ -40,3 +40,13 @@ export function readOutline(raw: string): { outline: Outline; error: string } {
       (error as Error).message };
   }
 }
+
+export function outlineGuard(pausedPlan: boolean, dirty: boolean) {
+  if (pausedPlan) return "连载中可直接编辑大纲。重新生成前请先结束本轮。";
+  if (dirty) return "请先保存大纲中的修改，或撤销未保存的修改。";
+  return "";
+}
+
+export function hasOutline(value: unknown) {
+  return object(value) && Object.keys(value).length > 0;
+}

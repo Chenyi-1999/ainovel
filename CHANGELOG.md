@@ -270,3 +270,13 @@
 - backend/app 的 gateway、main、worker、serial_worker、serial_context、serial_plan、serial_api 及 frontend 的 App、ModelProvider、SerialStudio、serialPolicy、outlineEditor 增加单次输出上限、对不可重试的接口错误停止扣次、优先重写不合格末节、分模式调用估算、保护与同步作者已有大纲、过滤过早揭底、保护 JSON 编辑中的原稿。复核指出的老任务、已有作者结局、普通大纲重生成与重试覆盖问题已修订，复核后无阻断。
 - backend/tests/test_provider.py、test_serial.py 与 frontend/tests/serial-workbench.test.mjs 补充回归，scripts/serial_fixture.py、verify_serial_live.py 支持主动波动和逐章校验，新增 verify_serial_faults.py 复现故障。Windows 后端 235 通过、1 跳过、1 警告，前端 21 项和 pnpm build 通过。仅 POSIX 检查在本机跳过。
 - 本条写入时待本地提交构建候选版，待 152 同产物独立复测和更新私有实例。未推送、未公开发布，未触碰 188 或历史服务，未使用用户密钥或真实模型。
+
+
+## AINOVEL-SERIAL-20261228-05
+
+- 时间 2026-12-28T18:19:38.195909+08:00 Asia/Shanghai，Codex /root。
+- 关联 04 和本地 80d8f62。152 验证目录运行该版本的 API、Worker 和网页，Linux 后端 236 项全部通过，Starlette 依赖有 1 条弃用提示。PostgreSQL 并发和租约、仅在模拟网关的密钥预览保存与四角色、带限流等八次故障的六章流程均通过。故障场景预留 35 次，34 条响应，6 章共 6,000 字，旧请求拒绝，早先的分节未重写。
+- 隔离黑盒验收第一轮 500 章整 1,000,000 字，2,566 次模拟调用，91.5 秒。第二轮 500 章 1,000,021 字，每章 1,961 至 2,066 字共 52 种长度，2,592 次模拟调用，110.1 秒。13 次短写各自重写末节和复审，各增加两次。两轮均为 13 卷、65 个副本、500 条有原文引证的笔记，终章提示可取第一章人物状态和伏笔答案。所有 TXT、Markdown 全文逐章一致，重启 API、Worker、网页后两份 TXT 摘要均不变。
+- 同一镜像已部署 152 的 /opt/ainovel-serial，正式 5 服务健康。验证了桌面入口自检、单次登录、退出、回放拒绝、无配置密钥、无小说和调用记录、50 条分类模板和 5 个 Skill、Worker 只读。独立浏览器在模拟栈验收 4,000 字两章、非法 JSON 提示、大纲世界观与结局修改、按新稿恢复、带章名复制出 2,000 字正文。真实 API 未测试。
+- 浏览器发现普通大纲重复生成按钮与错误覆盖说明，修正 frontend/src/App.tsx、outlineEditor.ts、styles.css、components/Studio/SkillLibrary.tsx 和 frontend/tests/serial-workbench.test.mjs。保留一个生成入口，未保存改稿可撤销，重新生成及另行新增章节前提示影响，复用旧任务和 Skill 时遵循同一限制。独立复核无阻断，前端 22 项通过，生产构建通过。README.md、docs/ARCHITECTURE.md、docs/LONGFORM.md 更新私有部署、交互、研究来源、边界和模拟复验说明。
+- 本条写入时待本地提交上列网页和文档，后端未改。待 152 校验修订版网页和对应正式部署。无 Git 远端推送、公开镜像或真实模型调用，未动 188 和历史实例。

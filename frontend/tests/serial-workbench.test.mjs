@@ -1,4 +1,4 @@
-import { readOutline } from "../src/outlineEditor.ts";
+import { hasOutline, outlineGuard, readOutline } from "../src/outlineEditor.ts";
 import test from "node:test";
 import assert from "node:assert/strict";
 import { serialEstimate, serialBudget, callLimit, isActiveJob, isResumableSerial, serialStatus } from "../src/serialPolicy.ts";
@@ -101,4 +101,14 @@ test("advanced outline edits preserve unseen planning fields and guard malformed
     assert.ok(readOutline(raw).error);
     assert.deepEqual(readOutline(raw).outline, {});
   }
+});
+
+test("every outline action respects existing plans and unsaved changes", () => {
+  assert.equal(hasOutline({}), false);
+  assert.equal(hasOutline(null), false);
+  assert.equal(hasOutline({ synopsis: "起点" }), true);
+  assert.equal(outlineGuard(false, false), "");
+  assert.match(outlineGuard(true, false), /结束本轮/);
+  assert.match(outlineGuard(true, true), /结束本轮/);
+  assert.match(outlineGuard(false, true), /保存/);
 });
