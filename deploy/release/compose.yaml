@@ -1,0 +1,78 @@
+name: ainovel-release
+services:
+  web:
+    image: ainovel-web:v1.0.0
+    pull_policy: never
+    ports:
+      - "127.0.0.1:${APP_PORT:-18110}:8081"
+    depends_on:
+      api:
+        condition: service_healthy
+    restart: unless-stopped
+    mem_limit: 64m
+  api:
+    image: ainovel-api:v1.0.0
+    pull_policy: never
+    env_file: .env
+    environment:
+      LLM_PROVIDER_FILE: /private-provider/provider.json
+      LLM_PROVIDER_TRUST_PROXY: "true"
+    volumes:
+      - ./.secrets/provider:/private-provider:rw
+    depends_on:
+      db:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    restart: unless-stopped
+    mem_limit: 192m
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8000/api/health')"]
+      interval: 20s
+      timeout: 5s
+      retries: 5
+  worker:
+    image: ainovel-api:v1.0.0
+    pull_policy: never
+    command: ["python", "-m", "app.worker"]
+    env_file: .env
+    environment:
+      LLM_PROVIDER_FILE: /private-provider/provider.json
+    volumes:
+      - ./.secrets/provider:/private-provider:ro
+    depends_on:
+      api:
+        condition: service_healthy
+    restart: unless-stopped
+    mem_limit: 192m
+  db:
+    image: pgvector/pgvector:pg17@sha256:5b07d56d9dff59b4dcfa6bb385f1870c9c4a2f30389bab4444e8d361e0739061
+    environment:
+      POSTGRES_DB: ainovel
+      POSTGRES_USER: ainovel
+      POSTGRES_PASSWORD: ${DB_PASSWORD:?Set DB_PASSWORD in .env}
+    command: ["postgres", "-c", "shared_buffers=32MB", "-c", "max_connections=30", "-c", "work_mem=2MB"]
+    volumes:
+      - postgres:/var/lib/postgresql/data
+    restart: unless-stopped
+    mem_limit: 192m
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ainovel -d ainovel"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+  redis:
+    image: redis:7.4-alpine@sha256:7f7d30b7fdd09467bac58198a1f166dd69789d348d4fe859cccb20e0cf287fbe
+    command: ["redis-server", "--appendonly", "yes", "--maxmemory", "32mb", "--maxmemory-policy", "noeviction"]
+    volumes:
+      - redis:/data
+    restart: unless-stopped
+    mem_limit: 64m
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 10s
+      timeout: 3s
+      retries: 5
+volumes:
+  postgres:
+  redis:

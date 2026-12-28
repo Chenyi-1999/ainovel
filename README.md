@@ -2,6 +2,10 @@
 
 输入几句话，自动生成大纲、世界观、人物、写作风格、分卷、副本、小情节和伏笔。可以只看计划、试写一章或在后台连续写作。支持逐章修改、复制、TXT / Markdown 导出、预算暂停和断点恢复。详细用法及模拟验收见 [长篇自动写作](docs/LONGFORM.md)。
 
+## 下载预构建镜像
+
+Linux amd64 新装可使用 [GitHub 发行版](https://github.com/Chenyi-1999/ainovel/releases) 或 [Gitee 发行版](https://gitee.com/star1999/ainovel/releases)。按 [镜像安装说明](deploy/release/README.md) 下载并校验应用镜像、部署包和 Compose 文件。数据库和 Redis 镜像需单独拉取。
+
 ## 私有部署
 
 推荐使用 SSH 转发访问单用户工作台。在新 Linux 目录中准备 Python 3、Docker Engine 和支持 `!override` 的 Docker Compose 2.24.4 或更新版本。以下命令供全新部署，在项目根目录运行。已有实例请保留原配置和数据卷，先查看本文的升级说明。
