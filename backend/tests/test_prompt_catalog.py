@@ -171,7 +171,7 @@ def test_schema1_upgrade_preserves_templates_history_and_user_data(tmp_path):
     check_schema(engine)
     with LocalSession(engine) as db:
         assert count_rows(db, PromptRevision) == 1
-        assert list(db.scalars(text("SELECT version FROM schema_migrations ORDER BY version"))) == [1, 2]
+        assert list(db.scalars(text("SELECT version FROM schema_migrations ORDER BY version"))) == [1, 3]
     engine.dispose()
 
 

@@ -229,3 +229,14 @@
 - 时间：2026-11-02T22:37:32.883673+08:00 Asia/Shanghai；代理/root；文件CHANGELOG.md，仅记录实际发布结果，无业务/运行配置变更。
 - 已完成Git发布：提交56b85917f34cd2ba39ea1ea524d41eda1315ae26成功推送Gitee origin/main（ee3eaba→56b8591），并首次推送GitHub Chenyi-1999/ainovel main（新分支）。两端ls-remote main回读均等于该完整hash；GitHub仓库API确认PUBLIC、isEmpty=false、默认main。本地主分支上游仍origin/main、工作树干净。完整历史与公开脚手架发布，私有目录/原文包/凭据不包含。
 - 验证：仅文档新增，差异检查通过，无新增应用测试、模型调用、数据库操作、容器重建或Codespace/Release/tag创建。188先前核对健康200及五容器正常，业务版本不变。本条将以文档提交同步两仓库，并使用D盘bundle快进188已确认干净的源码工作树，结束后核对HEAD/clean及health；不重复重建运行服务。未操作81或152项目，未暴露凭据。
+
+
+## AINOVEL-SERIAL-20261228-01
+
+- 时间 2026-12-28T16:17:17.400891+08:00 Asia/Shanghai，Codex /root。
+- 用户要求在 152 上以模拟模型验收百万字自动写作。Astra /root/longform_arch 提供架构和只读审查，/root/provider_prefs 实现密钥入口和网关，/root/longform_ui 实现工作台，其余开发、集成、服务器与记录由 /root 负责。工作区已移至 C:\A-GPTProject\GPT-AINovel，保留原协作规则及其他轮工作区日志。
+- 改动涵盖 backend/app 下的 db、migrations、main、services、worker、gateway、provider 和 serial 系列模块，backend/tests 中对应回归，frontend/src 的 App、styles、SerialStudio、ModelProvider、目录及策略模块、前端回归、Nginx、Compose 主配置及 private/verify 覆盖、scripts/setup_env.py、scripts/serial_fixture.py 和本日志。
+- 以阶段和逐章事务执行滚动细纲、人物与风格、分卷、副本、小情节、伏笔、机器连续性笔记。利用带引文的状态、跨章召回、近期结尾和受限资料控制上下文。隔离人工定稿和已有原稿。按实数调节目标，最终核验新增字数，按调用预扣、暂停、随进度恢复、有限重试、稿件版本失效、旧请求防重放。前端目录和正文按需加载，保留复制导出。新增安全入口、服务端私有文件与模型探针，禁止在运行中切换配置。schema 3 仅新增表和索引，既有库需离线迁移。
+- D 盘开发基线 AINOVEL-SERIAL-BASE-20261228T155209，SHA-256 830caa7d5a2a1ce15228c8afe6d2ccd157e6e6a49568c29f24dd1f53a8f8d139，103 个成员 CRC 及逐项摘要通过，未包含运行配置、库和参考源，未演练应用恢复。152 核实无旧项目、端口可用，拉取依赖，新建隔离目录。未接触原德国服务。
+- 本机验证中修复登录导入、超长测试名称、旧 CLI 配置时序和 schema 版本断言，后端最终 183 通过、1 Windows 跳过、1 既有警告。前端 19 项通过且生产构建通过，随后取消保存后自动获取列表，待重新构建。字数/记忆/凭据验证为模拟，尚待 PostgreSQL、152 Docker、百万字及实际界面验收。未调用真实模型。
+- 记录写入时待提交至本地主分支用于 152 确定版本构建。未对外推送或发布镜像，未部署运行实例。

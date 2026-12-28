@@ -3,9 +3,9 @@ import re
 
 import redis
 from fastapi import HTTPException
-from sqlalchemy import case, literal, or_, select
+from sqlalchemy import case, literal, or_, select, update
 
-from .db import Chapter, Job, Memory, Novel, Version
+from .db import Chapter, Job, Memory, Novel, SerialNote, Version
 
 KINDS = {"summary", "character", "setting", "timeline", "foreshadow"}
 
@@ -25,14 +25,13 @@ def assert_idle(db, novel_id):
 
 
 def invalidate_from(db, chapter):
-    later = db.scalars(select(Chapter).where(Chapter.novel_id == chapter.novel_id,
-                                           Chapter.number >= chapter.number)).all()
-    ids = [row.id for row in later]
-    for row in later:
-        row.memory_dirty = True
+    scope = (Chapter.novel_id == chapter.novel_id, Chapter.number >= chapter.number)
+    db.execute(update(Chapter).where(*scope).values(memory_dirty=True))
+    db.execute(update(Memory).where(Memory.source_chapter_id.in_(
+        select(Chapter.id).where(*scope))).values(stale=True))
+    db.execute(update(SerialNote).where(SerialNote.novel_id == chapter.novel_id,
+        SerialNote.number >= chapter.number).values(stale=True))
     chapter.status = "draft"
-    for memory in db.scalars(select(Memory).where(Memory.source_chapter_id.in_(ids))).all():
-        memory.stale = True
 
 
 def save_edit(db, chapter, title, content):

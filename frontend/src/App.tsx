@@ -39,6 +39,10 @@ import ForeshadowStudio from "./components/Studio/ForeshadowStudio";
 import RelationStudio from "./components/Studio/RelationStudio";
 import { canLeaveStudio, Memory as StudioMemory, Prompt } from "./components/Studio/shared";
 import { allowedWordRange, countNonWhitespaceCodePoints, writingCallLimit } from "./wordCount";
+import { chapterSummary, filterChapterDirectory, matchesChapterRequest, type Chapter, type ChapterSummary } from "./chapterDirectory";
+import { isActiveJob } from "./serialPolicy";
+import ModelProvider from "./components/Studio/ModelProvider";
+import SerialStudio from "./components/Studio/SerialStudio";
 
 type Novel = {
   id: string;
@@ -50,17 +54,7 @@ type Novel = {
   outline?: any;
   updated_at?: string;
 };
-type Chapter = {
-  id: string;
-  novel_id: string;
-  number: number;
-  title: string;
-  content: string;
-  status: "draft" | "confirmed";
-  memory_dirty?: boolean;
-  revision?: number;
-  updated_at?: string;
-};
+
 type Job = {
   id: string;
   kind: string;
@@ -73,11 +67,14 @@ type Job = {
   error?: string;
   result?: any;
   created_at?: string;
+  updated_at?: string;
+  cancel_requested?: boolean;
 };
 type Memory = StudioMemory;
 type Page =
   | "manuscript"
   | "outline"
+  | "serial"
   | "memory"
   | "prompts"
   | "skills"
@@ -116,6 +113,7 @@ const labelKind = (kind: string) =>
     rewrite: "选段改写",
     audit: "审稿检查",
     confirm: "提取记忆候选",
+    serial: "长篇连载",
   })[kind] || kind;
 const statusLabel = (status: string) =>
   ({
@@ -124,6 +122,8 @@ const statusLabel = (status: string) =>
     succeeded: "已完成",
     failed: "失败",
     cancelled: "已取消",
+    paused: "已暂停",
+    stopped: "已结束",
   })[status] || status;
 
 function App() {
@@ -132,8 +132,12 @@ function App() {
   const [loginBusy, setLoginBusy] = useState(false);
   const [novels, setNovels] = useState<Novel[]>([]);
   const [novel, setNovel] = useState<Novel | null>(null);
-  const [chapters, setChapters] = useState<Chapter[]>([]);
+  const [chapters, setChapters] = useState<ChapterSummary[]>([]);
   const [chapter, setChapter] = useState<Chapter | null>(null);
+  const [chapterSearch, setChapterSearch] = useState("");
+  const [chapterPage, setChapterPage] = useState(0);
+  const [chapterLoading, setChapterLoading] = useState(false);
+  const [modelListLoading, setModelListLoading] = useState(false);
   const [jobs, setJobs] = useState<Job[]>([]);
   const [memories, setMemories] = useState<Memory[]>([]);
   const [page, setPageState] = useState<Page>("manuscript");
@@ -177,46 +181,102 @@ function App() {
   const [showVersions, setShowVersions] = useState(false);
   const textarea = useRef<HTMLTextAreaElement>(null);
   const saveTimer = useRef<number | undefined>(undefined);
-  const jobStates = useRef<Record<string, string>>({});
   const jobSubmitting = useRef(false);
   const dirtyRef = useRef(false);
-  const chapterIdRef = useRef<string | undefined>(undefined);
-  const novelIdRef = useRef<string | undefined>(undefined);
+  const outlineDirtyRef = useRef(false);
+  const novelIdRef = useRef<string>();
+  const chapterIdRef = useRef<string>();
+  const chapterRef = useRef<Chapter | null>(null);
+  const chapterRequest = useRef(0);
+  const chapterFetch = useRef<AbortController>();
+  const chapterPending = useRef(false);
+  const bookRevision = useRef(0);
+  const bookRequest = useRef(0);
+  const jobRevision = useRef(0);
+  const lastSyncedProgress = useRef("");
 
   const refreshNovels = useCallback(async () => {
     const data: any = await api("/novels");
     setNovels(Array.isArray(data) ? data : data.novels || []);
   }, []);
-  const refreshForNovel = useCallback(async (id: string) => {
-    const [n, c, j, m] = await Promise.all([
-      api<Novel>(`/novels/${id}`),
-      api<any>(`/novels/${id}/chapters`),
-      api<any>(`/novels/${id}/jobs`),
-      api<any>(`/novels/${id}/memories`),
-    ]);
-    if (novelIdRef.current !== id || dirtyRef.current) return;
-    setNovel(n);
-    setOutlineDraft(n.outline ? JSON.stringify(n.outline, null, 2) : "");
-    const cs = Array.isArray(c) ? c : c.chapters || [];
-    setChapters(cs);
-    setJobs(Array.isArray(j) ? j : j.jobs || []);
-    setMemories(Array.isArray(m) ? m : m.memories || []);
-    const selectedId = chapterIdRef.current;
-    const fresh = selectedId
-      ? cs.find((x: Chapter) => x.id === selectedId)
-      : cs[0];
-    setChapter(fresh || null);
+  const displayChapter = useCallback((value: Chapter | null) => {
+    chapterRef.current = value;
+    chapterIdRef.current = value?.id;
+    dirtyRef.current = false;
+    setChapter(value);
+    setEditorTitle(value ? value.title || `第${value.number}章` : "");
+    setEditorText(value?.content || "");
   }, []);
-  const refreshStoryData = async (id: string) => {
-    const [m, j, c] = await Promise.all([
-      api<Memory[]>(`/novels/${id}/memories`),
-      api<Job[]>(`/novels/${id}/jobs`),
-      api<Chapter[]>(`/novels/${id}/chapters`),
+
+  const loadChapter = useCallback(async (id: string, chapterId: string, refresh = false) => {
+    if (novelIdRef.current !== id || (refresh && (chapterPending.current || dirtyRef.current))) return;
+    chapterFetch.current?.abort();
+    const controller = new AbortController();
+    chapterFetch.current = controller;
+    const request = ++chapterRequest.current;
+    if (!refresh) {
+      chapterPending.current = true;
+      setChapterLoading(true);
+      setCopyFallback("");
+      setError("");
+    }
+    try {
+      const body = await api<Chapter>(`/chapters/${chapterId}`, { signal: controller.signal });
+      if (controller.signal.aborted || !matchesChapterRequest(
+        body, id, chapterId, { novelId: novelIdRef.current, request: chapterRequest.current }, request,
+      ) || (refresh && dirtyRef.current)) return;
+      const selected = chapterRef.current;
+      if (refresh && (selected?.id !== chapterId || (selected.revision ?? 0) > (body.revision ?? 0))) return;
+      displayChapter(body);
+    } catch (e) {
+      if (!controller.signal.aborted && !refresh && chapterRequest.current === request && novelIdRef.current === id) {
+        setError(e instanceof Error ? e.message : "读取正文失败，请重新选择章节。");
+      }
+    } finally {
+      if (chapterRequest.current === request && !refresh) {
+        chapterPending.current = false;
+        setChapterLoading(false);
+      }
+    }
+  }, [displayChapter]);
+
+  const refreshBookInfo = useCallback(async (id: string, signal?: AbortSignal) => {
+    const request = ++bookRequest.current;
+    const revision = bookRevision.current;
+    const [n, directory, memory] = await Promise.all([
+      api<Novel>(`/novels/${id}`, { signal }),
+      api<ChapterSummary[]>(`/novels/${id}/chapters?summary=true`, { signal }),
+      api<Memory[]>(`/novels/${id}/memories`, { signal }),
     ]);
-    if (novelIdRef.current !== id) return;
-    setMemories(m); setJobs(j); setChapters(c);
-    if (!dirtyRef.current) setChapter(c.find(x => x.id === chapterIdRef.current) || c[0] || null);
+    if (signal?.aborted || novelIdRef.current !== id || bookRequest.current !== request || revision !== bookRevision.current || n.id !== id) return false;
+    setNovel(n);
+    setNovels(books => books.map(book => book.id === n.id ? n : book));
+    if (!outlineDirtyRef.current) setOutlineDraft(n.outline ? JSON.stringify(n.outline, null, 2) : "");
+    setChapters(directory);
+    setMemories(memory);
+    const selected = chapterRef.current;
+    const current = directory.find(row => row.id === selected?.id);
+    if (selected && current && (current.revision !== selected.revision || current.status !== selected.status ||
+        current.memory_dirty !== selected.memory_dirty || current.title !== selected.title)) {
+      void loadChapter(id, selected.id, true);
+    }
+    return true;
+  }, [loadChapter]);
+
+  const updateJob = (job: Job) => {
+    ++jobRevision.current;
+    setJobs(previous => [job, ...previous.filter(row => row.id !== job.id)]);
   };
+
+  const refreshStoryData = async (id: string) => {
+    const revision = jobRevision.current;
+    const [next] = await Promise.all([
+      api<Job[]>(`/novels/${id}/jobs`),
+      refreshBookInfo(id),
+    ]);
+    if (novelIdRef.current === id && revision === jobRevision.current) setJobs(next);
+  };
+
   useEffect(() => {
     api("/me")
       .then(async () => {
@@ -225,94 +285,70 @@ function App() {
       })
       .catch(() => setAuthenticated(false));
   }, [refreshNovels]);
+  const refreshSettings = useCallback(async () => {
+    setSettings(await api("/settings"));
+  }, []);
   useEffect(() => {
     if (!authenticated) return;
     refreshPrompts().catch((e) => setError(e.message));
-    api<any>("/settings")
-      .then(setSettings)
-      .catch((e) => setError(e.message));
-    api<any>("/models")
-      .then((x) => {
-        setModels(x.models || []);
-        setModelSource(x.source || "provider");
-      })
-      .catch(() => {});
-  }, [authenticated]);
+    refreshSettings().catch((e) => setError(e.message));
+  }, [authenticated, refreshPrompts, refreshSettings]);
   useEffect(() => {
-    if (novel) refreshForNovel(novel.id).catch((e) => setError(e.message));
-  }, [novel?.id]);
+    if (page === "settings" && authenticated) refreshSettings().catch(e => setError(e.message));
+  }, [page, authenticated, refreshSettings]);
   useEffect(() => {
     if (!novel) return;
-    const novelId = novel.id;
-    const timer = window.setInterval(
-      () =>
-        api<any>(`/novels/${novelId}/jobs`)
-          .then(async (x) => {
-            if (novelIdRef.current !== novelId) return;
-            const next: Job[] = Array.isArray(x) ? x : x.jobs || [];
-            setJobs(next);
-            const finished = next.some(
-              (j) =>
-                j.status === "succeeded" &&
-                jobStates.current[j.id] !== "succeeded",
-            );
-            if (finished && !dirtyRef.current) {
-              const [c, m, n]: any[] = await Promise.all([
-                api(`/novels/${novelId}/chapters`),
-                api(`/novels/${novelId}/memories`),
-                api<Novel>(`/novels/${novelId}`),
-              ]);
-              if (novelIdRef.current !== novelId || dirtyRef.current) return;
-              const cs = Array.isArray(c) ? c : c.chapters || [];
-              const ms = Array.isArray(m) ? m : m.memories || [];
-              const outlineFinished = next.some(
-                (j) =>
-                  j.kind === "outline" &&
-                  j.status === "succeeded" &&
-                  jobStates.current[j.id] !== "succeeded",
-              );
-              setChapters(cs);
-              setMemories(ms);
-              setNovel(n);
-              if (outlineFinished)
-                setOutlineDraft(
-                  n.outline ? JSON.stringify(n.outline, null, 2) : "",
-                );
-              const activeChapterId = chapterIdRef.current;
-              const fresh = activeChapterId
-                ? cs.find((item: Chapter) => item.id === activeChapterId)
-                : cs[0];
-              if (fresh) {
-                setChapter(fresh);
-                setEditorTitle(fresh.title || `第${fresh.number}章`);
-                setEditorText(fresh.content || "");
-              }
-              next.forEach((j) => (jobStates.current[j.id] = j.status));
-            }
-          })
-          .catch(() => {}),
-      2500,
-    );
-    return () => clearInterval(timer);
-  }, [novel?.id]);
+    const id = novel.id;
+    const controller = new AbortController();
+    let timer: number;
+    let initial = true;
+
+    async function poll() {
+      const revision = jobRevision.current;
+      try {
+        const next = await api<Job[]>(`/novels/${id}/jobs`, { signal: controller.signal });
+        if (controller.signal.aborted || novelIdRef.current !== id || revision !== jobRevision.current) return;
+        setJobs(next);
+        const progress = next.filter(j => j.kind === "write" || j.kind === "outline" || j.kind === "serial" ||
+          (j.kind === "confirm" && j.result?.applied)).map(j => [
+            j.id, j.current ?? 0, j.status === "succeeded", !!j.result?.plan_ready,
+          ].join(":")).sort().join("|");
+        if (initial || progress !== lastSyncedProgress.current) {
+          const updated = await refreshBookInfo(id, controller.signal);
+          if (updated) {
+            lastSyncedProgress.current = progress;
+            initial = false;
+          }
+        }
+      } catch (e) {
+        if (initial && !controller.signal.aborted && novelIdRef.current === id) {
+          setError(e instanceof Error ? e.message : "读取作品失败。");
+        }
+      } finally {
+        if (!controller.signal.aborted) timer = window.setTimeout(poll, 2500);
+      }
+    }
+
+    void poll();
+    return () => {
+      controller.abort();
+      window.clearTimeout(timer);
+    };
+  }, [novel?.id, refreshBookInfo]);
   useEffect(() => {
     setVersions([]);
     setShowVersions(false);
     setRewriteResult(null);
     setRewriteTarget(null);
-    if (chapter) {
-      setEditorTitle(chapter.title || `第${chapter.number}章`);
-      setEditorText(chapter.content || "");
-    } else {
-      setEditorTitle("");
-      setEditorText("");
-    }
+    setSelection("");
+    setRewritePrompt("");
+    setCopyFallback("");
   }, [chapter?.id]);
   useEffect(() => {
     if (novel && page === "usage")
       api<any>(`/novels/${novel.id}/usage`)
-        .then(setUsage)
-        .catch((e) => setError(e.message));
+        .then(result => { if (novelIdRef.current === novel.id) setUsage(result); })
+        .catch(e => { if (novelIdRef.current === novel.id) setError(e.message); });
   }, [novel?.id, page]);
   useEffect(
     () => () => {
@@ -320,18 +356,26 @@ function App() {
     },
     [],
   );
-  const activeJobs = jobs.filter((j) =>
-    ["pending", "running"].includes(j.status),
-  );
+  const activeJobs = jobs.filter(j => isActiveJob(j.status));
   const editingLocked = activeJobs.length > 0;
-  const currentChapterIndex = chapters.findIndex((x) => x.id === chapter?.id);
-  const dirty =
-    !!chapter &&
-    (editorText !== (chapter.content || "") ||
-      editorTitle !== (chapter.title || ""));
+  const editorLocked = editingLocked || chapterLoading || busy;
+  const filteredChapters = useMemo(() => filterChapterDirectory(chapters, chapterSearch), [chapters, chapterSearch]);
+  const pageSize = 60;
+  const directoryPages = Math.ceil(filteredChapters.length / pageSize);
+  const directoryPage = Math.min(chapterPage, Math.max(0, directoryPages - 1));
+  const visibleChapters = filteredChapters.slice(directoryPage * pageSize, (directoryPage + 1) * pageSize);
+  const dirty = !!chapter &&
+    (editorText !== chapter.content || editorTitle !== (chapter.title || `第${chapter.number}章`));
   dirtyRef.current = dirty;
-  chapterIdRef.current = chapter?.id;
-  novelIdRef.current = novel?.id;
+  useEffect(() => {
+    const protectDraft = (event: BeforeUnloadEvent) => {
+      if (!dirtyRef.current && !outlineDirtyRef.current) return;
+      event.preventDefault();
+      event.returnValue = "";
+    };
+    window.addEventListener("beforeunload", protectDraft);
+    return () => window.removeEventListener("beforeunload", protectDraft);
+  }, []);
   const outlineText = useMemo(
     () => JSON.stringify(novel?.outline || {}, null, 2),
     [novel?.outline],
@@ -343,10 +387,12 @@ function App() {
       return {};
     }
   }, [outlineDraft, outlineText]);
+  const editOutline = (value: string) => {
+    outlineDirtyRef.current = true;
+    setOutlineDraft(value);
+  };
   const updateOutlineField = (key: string, value: string) =>
-    setOutlineDraft(
-      JSON.stringify({ ...outlineObject, [key]: value }, null, 2),
-    );
+    editOutline(JSON.stringify({ ...outlineObject, [key]: value }, null, 2));
 
   const login = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -358,6 +404,7 @@ function App() {
         body: JSON.stringify({ password }),
       });
       setAuthenticated(true);
+      setPassword("");
       await refreshNovels();
     } catch (e: any) {
       setError(e.message);
@@ -365,14 +412,47 @@ function App() {
       setLoginBusy(false);
     }
   };
+  const selectBook = (value: Novel | null) => {
+    chapterFetch.current?.abort();
+    ++chapterRequest.current;
+    ++bookRequest.current;
+    ++bookRevision.current;
+    ++jobRevision.current;
+    chapterPending.current = false;
+    outlineDirtyRef.current = false;
+    lastSyncedProgress.current = "";
+    novelIdRef.current = value?.id;
+    displayChapter(null);
+    setChapterLoading(false);
+    setChapterSearch("");
+    setChapterPage(0);
+    setOutlineDraft("");
+    setOutlinePrompt("");
+    setError("");
+    setNotice("");
+    setCopyFallback("");
+    setShowExport(false);
+    setExportFrom("");
+    setExportTo("");
+    setInstructions("");
+    setJobs([]);
+    setChapters([]);
+    setMemories([]);
+    setUsage(null);
+    setNovel(value);
+  };
   const logout = async () => {
-    if (!canLeaveStudio()) return;
+    if (busy || !canLeaveStudio()) return;
+    if ((dirty || outlineDirtyRef.current) && !confirm("当前作品有未保存的修改。仍要退出吗？")) return;
     try {
       await api("/logout", { method: "POST" });
     } catch {}
     setAuthenticated(false);
-    setNovel(null);
+    selectBook(null);
     setNovels([]);
+    setSettings({});
+    setModels([]);
+    setPassword("");
   };
   const openNovel = async (n: Novel) => {
     if (!canLeaveStudio()) return;
@@ -383,16 +463,11 @@ function App() {
       return;
     }
     if (
-      dirty &&
-      !confirm("当前章节有未保存的修改，切换作品会放弃这些修改。仍要切换吗？")
+      (dirty || outlineDirtyRef.current) &&
+      !confirm("当前作品有未保存的修改，切换作品会放弃这些修改。仍要切换吗？")
     )
       return;
-    setError("");
-    setOutlineDraft("");
-    setJobs([]);
-    setChapters([]);
-    setNovel(n);
-    setChapter(null);
+    selectBook(n);
     setPageState("manuscript");
     setMobileOpen(false);
   };
@@ -400,6 +475,9 @@ function App() {
     e.preventDefault();
     if (!canLeaveStudio()) return;
     if (!newPremise.trim()) return;
+    if ((dirty || outlineDirtyRef.current) && !confirm("当前作品有未保存的修改。仍要新建并切换作品吗？")) return;
+    const submitter = (e.nativeEvent as SubmitEvent).submitter;
+    const openOutline = (submitter as HTMLButtonElement | null)?.value === "outline";
     setBusy(true);
     setError("");
     try {
@@ -412,12 +490,12 @@ function App() {
         }),
       });
       await refreshNovels();
-      setNovel(n);
-      setChapter(null);
+      selectBook(n);
       setShowNew(false);
-      setPageState("outline");
-      setOutlinePrompt("");
-      setNotice("小说已建立，接下来可以生成大纲。");
+      setNewPremise("");
+      setNewGenre("");
+      setNewStyle("");
+      setPageState(openOutline ? "outline" : "serial");
     } catch (e: any) {
       setError(e.message);
     } finally {
@@ -425,7 +503,7 @@ function App() {
     }
   };
   const newBlankChapter = async () => {
-    if (!novel || editingLocked) return;
+    if (!novel || editorLocked || busy) return;
     setBusy(true);
     setError("");
     try {
@@ -438,15 +516,19 @@ function App() {
             revision: chapter.revision,
           }),
         });
-        setChapters((xs) => xs.map((c) => (c.id === saved.id ? saved : c)));
-        setChapter((current) => (current?.id === saved.id ? saved : current));
+        ++bookRevision.current;
+        setChapters(rows => rows.map(c => c.id === saved.id ? chapterSummary(saved) : c));
+        if (chapterIdRef.current === saved.id) displayChapter(saved);
       }
       const created = await api<Chapter>(`/novels/${novel.id}/chapters`, {
         method: "POST",
         body: JSON.stringify({ content: "" }),
       });
-      setChapters((xs) => [...xs, created]);
-      setChapter(created);
+      ++bookRevision.current;
+      setChapters(rows => [...rows, chapterSummary(created)]);
+      setChapterSearch("");
+      setChapterPage(Math.floor(chapters.length / pageSize));
+      displayChapter(created);
       setNotice("已新建空白章节，可以粘贴或输入正文。");
     } catch (e: any) {
       setError(e.message);
@@ -455,7 +537,7 @@ function App() {
     }
   };
   const createJob = async (kind: string, extra: any = {}) => {
-    if (!novel || jobSubmitting.current) return;
+    if (!novel || busy || chapterLoading || jobSubmitting.current) return;
     if (activeJobs.length) {
       setError("当前已有生成任务，请等待完成或先停止任务。");
       return;
@@ -473,14 +555,15 @@ function App() {
             revision: chapter.revision,
           }),
         });
-        setChapter(updated);
-        setChapters((x) => x.map((c) => (c.id === updated.id ? updated : c)));
+        ++bookRevision.current;
+        if (chapterIdRef.current === updated.id) displayChapter(updated);
+        setChapters(rows => rows.map(c => c.id === updated.id ? chapterSummary(updated) : c));
       }
       const job = await api<Job>(`/novels/${novel.id}/jobs`, {
         method: "POST",
         body: JSON.stringify({ kind, ...(matchingPrompts(prompts, kind, novel.id).some(p => p.id === promptChoice[kind]) ? { prompt_template_id: promptChoice[kind] } : {}), ...extra, idempotency_key: `${Date.now()}-${Math.random().toString(36).slice(2)}` }),
       });
-      setJobs((x) => [job, ...x]);
+      updateJob(job);
       setPage("tasks");
       setNotice(`${labelKind(kind)}任务已加入队列。${kind === "confirm" ? "完成后请到故事记忆审核候选，采纳后才会定稿。" : ""}`);
     } catch (e: any) {
@@ -491,7 +574,7 @@ function App() {
     }
   };
   const saveChapter = async () => {
-    if (!chapter || editingLocked) return;
+    if (!chapter || editorLocked || busy) return;
     const targetId = chapter.id;
     setBusy(true);
     setError("");
@@ -504,8 +587,9 @@ function App() {
           revision: chapter.revision,
         }),
       });
-      setChapter((current) => (current?.id === updated.id ? updated : current));
-      setChapters((x) => x.map((c) => (c.id === updated.id ? updated : c)));
+      ++bookRevision.current;
+      if (chapterIdRef.current === updated.id) displayChapter(updated);
+      setChapters(rows => rows.map(c => c.id === updated.id ? chapterSummary(updated) : c));
       setNotice("章节已保存。");
     } catch (e: any) {
       setError(e.message);
@@ -529,7 +613,10 @@ function App() {
         body: JSON.stringify({ outline, title: outline.title || novel.title }),
       });
       if (novelIdRef.current === id) {
+        ++bookRevision.current;
+        outlineDirtyRef.current = false;
         setNovel(n);
+        setOutlineDraft(JSON.stringify(n.outline || {}, null, 2));
         setNotice("大纲已保存。");
       }
       await refreshNovels();
@@ -543,15 +630,17 @@ function App() {
       setBusy(false);
     }
   };
-  const selectChapter = (c: Chapter) => {
-    if (busy || c.id === chapter?.id) return;
-    if (
-      dirty &&
-      !confirm("当前章节有未保存的修改，切换章节会放弃这些修改。仍要切换吗？")
-    )
-      return;
-    setChapter(c);
-    setPage("manuscript");
+  const selectChapter = (chapterId: string, fromSerial = false) => {
+    if (busy || !novelIdRef.current || !canLeaveStudio()) return;
+    if (dirty && chapterId !== chapterIdRef.current && !confirm("当前章节有未保存的修改，切换章节会放弃这些修改。仍要切换吗？")) return;
+    if (fromSerial) {
+      setChapterSearch("");
+      const index = chapters.findIndex(row => row.id === chapterId);
+      if (index !== -1) setChapterPage(Math.floor(index / pageSize));
+    }
+    setPageState("manuscript");
+    if (chapterId === chapterIdRef.current && !chapterPending.current) return;
+    void loadChapter(novelIdRef.current, chapterId);
   };
   const chapterCopyText = () => {
     const heading = chapter
@@ -570,11 +659,14 @@ function App() {
   };
   const copyText = async () => {
     const text = chapterCopyText();
+    const request = chapterRequest.current;
     try {
       await navigator.clipboard.writeText(text);
+      if (chapterRequest.current !== request) return;
       setCopyFallback("");
       setNotice("正文已复制，可以粘贴到发布平台。");
     } catch {
+      if (chapterRequest.current !== request) return;
       const area = document.createElement("textarea");
       area.value = text;
       area.style.position = "fixed";
@@ -635,9 +727,10 @@ function App() {
     setRewriteResult(null);
   };
   const jobAction = async (id: string, action: string) => {
+    const book = novelIdRef.current;
     try {
       const j = await api<Job>(`/jobs/${id}/${action}`, { method: "POST" });
-      setJobs((xs) => xs.map((x) => (x.id === id ? j : x)));
+      if (novelIdRef.current === book) updateJob(j);
     } catch (e: any) {
       setError(e.message);
     }
@@ -656,6 +749,7 @@ function App() {
       setError("这份改写基于较早版本或其他章节，请重新生成后再应用。");
       return;
     }
+    dirtyRef.current = true;
     setEditorText(rewriteResult);
     setRewriteResult(null);
     setNotice("改写稿已放入编辑器，保存后生效。");
@@ -688,16 +782,35 @@ function App() {
       setPage("manuscript");
     } else if (job.kind === "outline" && job.result) {
       setNovel((v) => (v ? { ...v, outline: job.result } : v));
-      setOutlineDraft(JSON.stringify(job.result, null, 2));
+      editOutline(JSON.stringify(job.result, null, 2));
       setPage("outline");
     }
   };
+  const refreshModels = async () => {
+    setModelListLoading(true);
+    setError("");
+    try {
+      const result = await api<{ models: string[]; source: string }>("/models");
+      setModels(result.models);
+      setModelSource(result.source);
+    } catch (e) {
+      setError(e instanceof Error ? e.message : "读取可用模型失败，请到供应商控制台确认模型名称。");
+    } finally {
+      setModelListLoading(false);
+    }
+  };
+  const updatedProvider = async () => {
+    setModels([]);
+    setModelSource("provider");
+    await refreshSettings();
+  };
   const saveSettings = async () => {
+    const { base_url, has_api_key, transport, ...modelSettings } = settings;
     setBusy(true);
     try {
       const next = await api("/settings", {
         method: "PATCH",
-        body: JSON.stringify(settings),
+        body: JSON.stringify(modelSettings),
       });
       setSettings(next);
       setNotice("模型设置已保存。");
@@ -857,6 +970,7 @@ function App() {
         </div>
         <nav className="nav-list">
           {navItem("manuscript", "正文编辑", SquarePen)}
+          {navItem("serial", "长篇连载", BookOpen)}
           {navItem("outline", "故事大纲", LayoutDashboard)}
           {navItem("tasks", "生成任务", ListChecks, activeJobs.length)}
         </nav>
@@ -916,7 +1030,7 @@ function App() {
           <div className="top-right">
             <span className="autosave">
               <span className="live-dot" />
-              {dirty ? "有未保存更改" : "已同步"}
+              {dirty || outlineDirtyRef.current ? "有未保存更改" : "已同步"}
             </span>
             <button
               className="icon-button"
@@ -984,26 +1098,14 @@ function App() {
                     </p>
                   </div>
                 </div>
-                <div className="security-callout">
-                  <ShieldCheck size={18} />
-                  <div>
-                    <b>API 密钥已在服务器端配置</b>
-                    <span>
-                      {settings.has_api_key
-                        ? "密钥已保存，不会显示在此页面。"
-                        : "尚未检测到密钥，请在服务器环境配置后再生成。"}
-                    </span>
-                  </div>
+                <ModelProvider api={api} locked={editingLocked} onConfigured={updatedProvider} />
+                <div className="model-settings-header">
+                  <h3>按创作环节选择模型</h3>
+                  <button className="button outline small" type="button"
+                    onClick={() => void refreshModels()} disabled={modelListLoading || !settings.has_api_key}>
+                    <RefreshCw size={14} /> {modelListLoading ? "正在读取…" : "读取模型目录"}
+                  </button>
                 </div>
-                <label htmlFor="base-url">接口地址</label>
-                <input
-                  id="base-url"
-                  value={settings.base_url || ""}
-                  onChange={(e) =>
-                    setSettings({ ...settings, base_url: e.target.value })
-                  }
-                  placeholder="https://api.example.com/v1"
-                />
                 <div className="settings-grid">
                   {[
                     ["outline_model", "大纲模型"],
@@ -1097,7 +1199,7 @@ function App() {
                   <button
                     className="button primary"
                     onClick={saveSettings}
-                    disabled={busy}
+                    disabled={busy || !settings.writing_model || editingLocked}
                   >
                     <Save size={16} />
                     保存设置
@@ -1128,6 +1230,7 @@ function App() {
                     <Sparkles size={17} />
                     开始一部新小说
                   </button>
+                  {settings.has_api_key === false && <button type="button" className="button outline welcome-api" onClick={() => setPage("settings")}><Settings2 size={16} /> 配置模型 API</button>}
                   <div className="welcome-proof">
                     <span>
                       <Check size={14} />
@@ -1262,16 +1365,19 @@ function App() {
                 </div>
                 {(page === "manuscript" || page === "outline") && <p className="model-call-note">生成、大纲、改写、审稿与记忆提取会调用已配置模型并计入用量。记忆候选须审核采纳后才会定稿。{page === "manuscript" && `按当前设置续写每章最多 ${currentWritingLimit.perChapter} 次，本批最多 ${currentWritingLimit.batchTotal} 次（含一次审稿，重试另计）。目标字数越高，调用越多。字数不含空白和标题，含标点。`}</p>}
                 <div className="tabs">
-                  {(["manuscript", "outline", "memory", "foreshadows", "relations", "tasks"] as Page[]).map(
+                  {(["manuscript", "serial", "outline", "memory", "foreshadows", "relations", "tasks"] as Page[]).map(
                     (p) => (
                       <button
                         key={p}
                         className={page === p ? "tab active" : "tab"}
                         onClick={() => setPage(p)}
+                        aria-current={page === p ? "page" : undefined}
                       >
                         {p === "manuscript"
                           ? "正文编辑"
-                          : p === "outline"
+                          : p === "serial"
+                            ? "长篇连载"
+                            : p === "outline"
                             ? "故事大纲"
                             : p === "memory"
                               ? "故事记忆"
@@ -1280,6 +1386,22 @@ function App() {
                     ),
                   )}
                 </div>
+                {page === "serial" && <SerialStudio
+                  key={novel.id}
+                  api={api}
+                  novelId={novel.id}
+                  latestJob={jobs.find(job => job.kind === "serial")}
+                  apiReady={settings.has_api_key}
+                  locked={editingLocked || busy || chapterLoading}
+                  dirty={dirty}
+                  outlineDirty={outlineDirtyRef.current}
+                  planningStyle={novel.style}
+                  promptPicker={promptSelector("write")}
+                  selectedTemplate={matchingPrompts(prompts, "write", novel.id).some(p => p.id === promptChoice.write) ? promptChoice.write : undefined}
+                  onJob={job => { if (novelIdRef.current === novel.id) updateJob(job); }}
+                  onSettings={() => setPage("settings")}
+                  onChapter={id => selectChapter(id, true)}
+                />}
                 {page === "manuscript" && (
                   <div className="editor-layout">
                     <aside className="chapter-rail">
@@ -1311,12 +1433,19 @@ function App() {
                           </button>
                         </div>
                       </div>
+                      {chapters.length > 0 && <div className="chapter-search">
+                        <Search size={15} aria-hidden="true" />
+                        <input type="search" aria-label="按章号或标题搜索"
+                          placeholder="按章号或标题搜索" value={chapterSearch}
+                          onChange={event => { setChapterSearch(event.target.value); setChapterPage(0); }} />
+                      </div>}
                       <div className="chapter-list">
-                        {chapters.length ? (
-                          chapters.map((c) => (
+                        {visibleChapters.length ? (
+                          visibleChapters.map((c) => (
                             <button
                               key={c.id}
-                              onClick={() => selectChapter(c)}
+                              onClick={() => selectChapter(c.id)}
+                              aria-current={chapter?.id === c.id ? "true" : undefined}
                               className={`chapter-row ${chapter?.id === c.id ? "active" : ""}`}
                             >
                               <span className="chapter-index">
@@ -1334,16 +1463,17 @@ function App() {
                         ) : (
                           <div className="empty-chapters">
                             <FileText size={22} />
-                            <span>
-                              大纲生成后，
-                              <br />
-                              这里会出现章节。
-                            </span>
+                            <span>{chapterSearch.trim() ? "没有找到匹配的章节。" : "生成正文后，这里会出现章节。"}</span>
                           </div>
                         )}
                       </div>
+                      {directoryPages > 1 && <nav className="chapter-pagination" aria-label="章节目录分页">
+                        <button className="text-button" type="button" disabled={directoryPage === 0} onClick={() => setChapterPage(directoryPage - 1)}>上一页</button>
+                        <span>{directoryPage + 1} / {directoryPages}</span>
+                        <button className="text-button" type="button" disabled={directoryPage + 1 >= directoryPages} onClick={() => setChapterPage(directoryPage + 1)}>下一页</button>
+                      </nav>}
                     </aside>
-                    <section className="editor-card">
+                    <section className="editor-card" aria-busy={chapterLoading}>
                       <div className="editor-toolbar">
                         <div className="doc-label">
                           <span className="doc-icon">
@@ -1351,14 +1481,14 @@ function App() {
                           </span>
                           <span>
                             <b>
-                              {chapter ? `第 ${chapter.number} 章` : "尚未开始"}
+                              {chapterLoading ? "读取章节" : chapter ? `第 ${chapter.number} 章` : "尚未选章"}
                             </b>
                             <small>
-                              {chapter
+                              {chapterLoading ? "正在加载正文" : chapter
                                 ? chapter.status === "confirmed"
                                   ? "已确认定稿"
                                   : `第 ${chapter.revision || 1} 版草稿`
-                                : "先生成大纲，再开始写作"}
+                                : chapters.length ? "从目录选章" : "创建规划后开始写作"}
                             </small>
                           </span>
                         </div>
@@ -1373,7 +1503,7 @@ function App() {
                           </label>
                           <button
                             className="button outline small"
-                            disabled={!chapter || !editorText}
+                            disabled={chapterLoading || !chapter || !editorText}
                             onClick={copyText}
                           >
                             <Clipboard size={15} />
@@ -1381,14 +1511,14 @@ function App() {
                           </button>
                           <button
                             className="button outline small"
-                            disabled={!chapter || !editorText}
+                            disabled={chapterLoading || !chapter || !editorText}
                             onClick={() => showManualCopy()}
                           >
                             手动复制
                           </button>
                           <button
                             className="button primary small"
-                            disabled={!dirty || busy}
+                            disabled={!dirty || busy || editorLocked}
                             onClick={saveChapter}
                           >
                             <Save size={15} />
@@ -1396,15 +1526,19 @@ function App() {
                           </button>
                         </div>
                       </div>
-                      {chapter ? (
+                      {chapterLoading ? <div className="editor-empty" role="status">
+                        <div className="empty-icon"><LoaderCircle size={21} className="spin" /></div>
+                        <h3>正在打开章节</h3>
+                      </div> : chapter ? (
                         <>
                           <div className="title-input-wrap">
                             <label htmlFor="chapter-title">章节标题</label>
                             <input
                               id="chapter-title"
-                              disabled={editingLocked}
+                              disabled={editorLocked}
                               value={editorTitle}
                               onChange={(e) => {
+                                dirtyRef.current = true;
                                 setEditorTitle(e.target.value);
                                 scheduleSave();
                               }}
@@ -1413,11 +1547,12 @@ function App() {
                           </div>
                           <textarea
                             ref={textarea}
-                            disabled={editingLocked}
+                            disabled={editorLocked}
                             className="manuscript"
                             aria-label="章节正文"
                             value={editorText}
                             onChange={(e) => {
+                              dirtyRef.current = true;
                               setEditorText(e.target.value);
                               scheduleSave();
                             }}
@@ -1514,6 +1649,7 @@ function App() {
                                     <button
                                       className="button outline small"
                                       onClick={() => {
+                                        dirtyRef.current = true;
                                         setEditorTitle(v.title || editorTitle);
                                         setEditorText(v.content || "");
                                         setShowVersions(false);
@@ -1602,15 +1738,12 @@ function App() {
                           <div className="empty-icon">
                             <SquarePen size={22} />
                           </div>
-                          <h3>故事还在等第一行</h3>
-                          <p>先写几句话生成大纲，再从第一章开始。</p>
-                          <button
-                            className="button primary"
-                            onClick={() => setPage("outline")}
-                          >
-                            <LayoutDashboard size={16} />
-                            查看故事大纲
-                          </button>
+                          <h3>{chapters.length ? "从目录选择要阅读的章节" : "故事还在等第一行"}</h3>
+                          <p>{chapters.length ? "按章号或标题搜索，打开后即可编辑和复制正文。" : "先根据故事灵感生成规划，再开始写作。"}</p>
+                          {!chapters.length && <div className="studio-actions">
+                            <button className="button primary" onClick={() => setPage("serial")}><BookOpen size={16} /> 长篇连载</button>
+                            <button className="button outline" onClick={() => setPage("outline")}><LayoutDashboard size={16} /> 故事大纲</button>
+                          </div>}
                         </div>
                       )}
                     </section>
@@ -1744,7 +1877,7 @@ function App() {
                             aria-label="完整大纲 JSON"
                             className="outline-editor"
                             value={outlineDraft || outlineText}
-                            onChange={(e) => setOutlineDraft(e.target.value)}
+                            onChange={(e) => editOutline(e.target.value)}
                           />
                           <small>
                             高级编辑使用 JSON 格式，保存前会校验结构。
@@ -1832,7 +1965,8 @@ function App() {
                                     查看结果
                                   </button>
                                 )}
-                              {["pending", "running"].includes(j.status) && (
+                              {j.kind === "serial" && <button className="button soft small" onClick={() => setPage("serial")}>查看连载</button>}
+                              {j.kind !== "serial" && isActiveJob(j.status) && (
                                 <button
                                   className="button outline small"
                                   onClick={() => jobAction(j.id, "cancel")}
@@ -1840,7 +1974,7 @@ function App() {
                                   停止
                                 </button>
                               )}
-                              {j.status === "failed" && (
+                              {j.kind !== "serial" && j.status === "failed" && (
                                 <button
                                   className="button outline small"
                                   onClick={() => jobAction(j.id, "retry")}
@@ -1999,16 +2133,12 @@ function App() {
                 >
                   先等等
                 </button>
-                <button
-                  className="button primary"
-                  disabled={busy || !newPremise.trim()}
-                >
-                  {busy ? (
-                    <LoaderCircle className="spin" />
-                  ) : (
-                    <Sparkles size={16} />
-                  )}
-                  建立故事
+                <button className="button primary" type="submit" value="serial" disabled={busy || !newPremise.trim()}>
+                  {busy ? <LoaderCircle size={16} className="spin" /> : <Sparkles size={16} />}
+                  创建并规划长篇
+                </button>
+                <button className="button outline" type="submit" value="outline" disabled={busy || !newPremise.trim()}>
+                  进入手动工作台
                 </button>
               </div>
             </form>

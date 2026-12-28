@@ -58,9 +58,10 @@ def test_cli_isolation_stdin_proxy_and_usage(client, novel, fake_cli, monkeypatc
     calls = fake_cli(script="import sys,json\nvalue=sys.stdin.buffer.read().decode('utf-8')\n"
                      "assert value == '第一章中文要求'\n"
                      f"sys.stdout.buffer.write({json.dumps(envelope()).encode()!r})\n")
+    configured = client.patch("/api/settings", json={"outline_model": "glm-5.3", "input_price_per_million": 2,
+                                                     "output_price_per_million": 3})
+    assert configured.status_code == 200
     task = job(client, novel)
-    client.patch("/api/settings", json={"outline_model": "glm-5.3", "input_price_per_million": 2,
-                                        "output_price_per_million": 3})
     result = gateway.complete(novel["id"], task, "outline", "第一章中文要求", "中文作者", max_tokens=1234)
     assert gateway.parse_json(result)["synopsis"] == "寻找古药"
     call = calls[0]

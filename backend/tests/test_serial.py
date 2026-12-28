@@ -1,0 +1,287 @@
+"""Simulated story contracts over the real FastAPI, job and persistence paths."""
+import json
+import math
+import sys
+from datetime import timedelta
+from pathlib import Path
+
+import pytest
+from sqlalchemy import func, select, text
+
+from app import gateway, serial_api, worker
+from app.db import Chapter, Job, SerialArc, SerialNote, SerialRun, SerialState, Session, now
+from app.length import count_body_words, word_bounds
+from app.serial_context import latest_states
+from app.serial_plan import (advance_threads, bounded, chapter_target, check_repetition, checked_arc, checked_note,
+                             checked_plan, new_threads, relevant_threads, volume_ranges)
+from app.serial_worker import reserve
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "scripts"))
+import serial_fixture as fixture
+
+
+@pytest.fixture
+def mock(monkeypatch):
+    calls = []
+    def complete(novel, job, purpose, prompt, system, **kwargs):
+        data = json.loads(prompt.rsplit("\n", 1)[-1])
+        calls.append((purpose, data, system))
+        return fixture.answer(prompt, system)
+    monkeypatch.setattr(gateway, "complete", complete)
+    monkeypatch.setattr(serial_api, "wake_worker", lambda: None)
+    return calls
+
+
+def prefix(novel):
+    return f"/api/novels/{novel['id']}"
+
+
+def start(client, novel, **options):
+    body = {"total_words": 3000, "target_words": 1000, "max_calls": 60, "pause_after": 0,
+            "idempotency_key": "one-request", **options}
+    response = client.post(prefix(novel) + "/serial", json=body)
+    assert response.status_code == 200, response.text
+    return response.json()
+
+
+def fetch(client, job):
+    return client.get(f"/api/jobs/{job['id']}").json()
+
+
+def step():
+    task = worker.claim_job()
+    assert task
+    worker.run_job(*task)
+
+
+def drain(client, job, steps=18):
+    for _ in range(steps):
+        live = fetch(client, job)
+        if live["status"] not in ("pending", "running"):
+            return live
+        step()
+    raise AssertionError("run exceeded test bound")
+
+
+def resume_body(client, job, **changes):
+    return {"max_calls": 60, "pause_after": 0, "expected_updated_at": fetch(client, job)["updated_at"], **changes}
+
+
+def resume(client, job, **changes):
+    response = client.post(f"/api/jobs/{job['id']}/resume", json=resume_body(client, job, **changes))
+    assert response.status_code == 200, response.text
+    return response.json()
+
+
+def test_end_to_end_with_memory_and_export(client, novel, mock):
+    path = prefix(novel)
+    assert client.get(path + "/serial").json()["job"] is None
+    job = start(client, novel, style_preset="mystery")
+    assert start(client, novel, style_preset="mystery")["id"] == job["id"]
+    assert client.post(path + "/serial", json={"idempotency_key": "one-request"}).status_code == 409
+    assert client.post(path + "/jobs", json={"kind": "write"}).status_code == 409
+    assert client.patch("/api/settings", json={"temperature": 1.0}).status_code == 409
+    final = drain(client, job)
+    assert final["status"] == "succeeded", final
+    assert final["current"] == 3 and 3000 <= final["result"]["words"] < 3300
+    assert len(mock) == final["result"]["calls_used"] == 14
+    details = client.get(path + "/serial").json()
+    assert details["plan"]["style"]["voice"] and "推理" in mock[0][1]["context"]["style_guide"]
+    assert len(details["arc"]["chapters"]) == 3 and not details["changed"]
+    assert details["threads"][0]["status"] == "resolved"
+    assert not client.get(path + "/memories").json()
+    assert not client.get(path + "/foreshadows").json()
+    assert all(note["quote"] and not note["stale"] for note in details["notes"])
+    assert len(client.get(path + "/serial?before=2").json()["notes"]) == 1
+    assert "prompt_snapshot" not in final["payload"] and "owner_token" not in final
+    directory = client.get(path + "/chapters?summary=true").json()
+    assert len(directory) == 3 and all("content" not in row for row in directory)
+    chapters = [client.get("/api/chapters/" + row["id"]).json() for row in directory]
+    assert chapters == client.get(path + "/chapters").json()
+    assert sum(count_body_words(c["content"]) for c in chapters) == final["result"]["words"]
+    assert all(c["status"] == "draft" for c in chapters)
+    assert chapters[0]["content"] in client.get(path + "/export").text
+    assert chapters[2]["content"] in client.get(path + "/export?format=md&from_chapter=3").text
+    final_prompt = [data for purpose, data, system in mock if purpose == "write" and data["context"]["finale"]][0]
+    assert final_prompt["context"]["thread_instructions"][0]["payoff"]
+    assert any("全书收官" in system for _, _, system in mock)
+    assert client.delete(path).status_code == 200
+    with Session() as db:
+        for model in (SerialNote, SerialArc, SerialRun, SerialState, Chapter, Job):
+            assert db.scalar(select(func.count()).select_from(model)) == 0
+
+
+def test_plan_only_trial_resume_replay_and_budget(client, novel, mock):
+    job = start(client, novel, pause_after=-1, max_calls=1)
+    planned = drain(client, job)
+    assert planned["status"] == "paused" and planned["result"]["plan_ready"] and len(mock) == 1
+    assert client.post(f"/api/jobs/{job['id']}/retry").status_code == 409
+    assert client.post(prefix(novel) + "/serial", json={"idempotency_key": "another"}).status_code == 409
+    req = resume_body(client, job, pause_after=1, max_calls=12)
+    url = f"/api/jobs/{job['id']}/resume"
+    assert client.post(url, json=req).status_code == 200
+    assert drain(client, job)["current"] == 1
+    assert client.post(url, json=req).status_code == 409
+    assert worker.claim_job() is None
+    resume(client, job, max_calls=12)
+    partial = drain(client, job)
+    assert partial["status"] == "paused" and partial["current"] == 2
+    assert len(mock) == partial["result"]["calls_used"] == 12
+    assert client.post(url, json=resume_body(client, job, max_calls=12)).status_code == 409
+    resume(client, job)
+    assert drain(client, job)["status"] == "succeeded"
+    assert len(mock) == 14
+
+
+def test_manual_edit_invalidates_and_refreshes_separately(client, novel, mock):
+    job = start(client, novel, pause_after=1)
+    assert drain(client, job)["current"] == 1
+    path = prefix(novel)
+    chapter = client.get(path + "/chapters").json()[0]
+    body = chapter["content"].replace("第一次", "头一次") + "沈遥用木尺圈出最北边的岛。"
+    assert client.patch("/api/chapters/" + chapter["id"], json={"revision": 1, "content": body}).status_code == 200
+    progress = client.get(path + "/serial").json()
+    assert progress["changed"] and progress["notes"][0]["stale"]
+    with Session() as db:
+        assert latest_states(db, novel["id"], 450, ["秋澜"]) == []
+    assert client.post(f"/api/jobs/{job['id']}/resume", json=resume_body(client, job)).status_code == 409
+    resume(client, job, refresh_context=True)
+    step()
+    assert mock[-1][0] == "confirm" and mock[-1][1]["content"] == body
+    assert not client.get(path + "/serial").json()["notes"][0]["stale"]
+    assert drain(client, job)["status"] == "succeeded"
+    assert client.get("/api/chapters/" + chapter["id"]).json()["content"] == body
+    assert client.get("/api/chapters/" + chapter["id"] + "/versions").json()[0]["content"] == chapter["content"]
+    with Session() as db:
+        state = latest_states(db, novel["id"], 450, ["秋澜"])
+        assert len(state) == 1 and state[0]["number"] == 1
+
+
+def test_after_external_append_only_fresh_run_can_continue(client, novel, mock):
+    path = prefix(novel)
+    job = start(client, novel, pause_after=1)
+    assert drain(client, job)["status"] == "paused"
+    assert client.post(path + "/chapters", json={"content": "作者补入的正文。"}).status_code == 200
+    assert client.post(f"/api/jobs/{job['id']}/resume", json=resume_body(client, job, refresh_context=True)).status_code == 409
+    assert client.post(f"/api/jobs/{job['id']}/finish").json()["status"] == "stopped"
+    second = start(client, novel, idempotency_key="follow-up", total_words=1000)
+    assert second["result"]["start_number"] == 3
+    assert drain(client, second)["status"] == "succeeded"
+    assert client.get(path + "/chapters").json()[1]["content"] == "作者补入的正文。"
+
+
+def test_pause_during_provider_and_lease_takeover(client, novel, mock, monkeypatch):
+    job = start(client, novel)
+    step()
+    step()
+    original = gateway.complete
+    def pause(*args, **kwargs):
+        output = original(*args, **kwargs)
+        assert client.post(f"/api/jobs/{job['id']}/pause").status_code == 200
+        return output
+    monkeypatch.setattr(gateway, "complete", pause)
+    step()
+    assert fetch(client, job)["status"] == "paused" and len(mock) == 3
+    assert not client.get(prefix(novel) + "/chapters").json()
+    resume(client, job)
+    old_claim = worker.claim_job()
+    with Session() as db:
+        old = db.get(Job, job["id"])
+        old.lease_until = now() - timedelta(minutes=2)
+        db.commit()
+    new_claim = worker.claim_job()
+    assert old_claim[1] != new_claim[1]
+    with pytest.raises(worker.Superseded):
+        reserve(old, "过期")
+    worker.run_job(*old_claim)
+    assert len(mock) == 3
+    monkeypatch.setattr(gateway, "complete", original)
+    worker.run_job(*new_claim)
+    assert fetch(client, job)["current"] == 1
+
+
+def test_memory_failure_preserves_reviewed_draft_and_retries_only_memory(client, novel, mock, monkeypatch):
+    job = start(client, novel)
+    step()
+    step()
+    original = gateway.complete
+    def reject(*args, **kwargs):
+        result = original(*args, **kwargs)
+        if args[2] == "confirm":
+            data = json.loads(result)
+            data["quote"] = "这段文字不在原文中"
+            return json.dumps(data)
+        return result
+    monkeypatch.setattr(gateway, "complete", reject)
+    for i in range(3):
+        step()
+        if i < 2:
+            assert worker.claim_job() is None
+            with Session() as db:
+                db.get(Job, job["id"]).lease_until = now() - timedelta(seconds=1)
+                db.commit()
+    live = fetch(client, job)
+    assert live["status"] == "failed" and live["result"]["review_ready"]
+    assert not client.get(prefix(novel) + "/chapters").json()
+    assert [c[0] for c in mock].count("write") == 2
+    monkeypatch.setattr(gateway, "complete", original)
+    resume(client, job)
+    step()
+    assert [c[0] for c in mock].count("write") == 2
+    assert fetch(client, job)["current"] == 1
+
+
+@pytest.mark.parametrize("raw", ["私密\x00输入", "不安全\udfff", "界" * 16000], ids=["null", "surrogate", "oversize"])
+def test_unusable_section_never_remains_in_checkpoint(client, novel, mock, monkeypatch, raw):
+    job = start(client, novel)
+    step()
+    step()
+    monkeypatch.setattr(gateway, "complete", lambda *a, **kw: json.dumps({"title": "标题", "scenes": [{"id": 1, "content": raw}]}))
+    step()
+    with Session() as db:
+        assert not db.get(SerialRun, job["id"]).staging
+    assert fetch(client, job)["result"]["calls_used"] == 3
+
+
+def test_key_required_and_oversized_count_rejected(client, novel, mock, monkeypatch):
+    url = prefix(novel) + "/serial"
+    assert client.post(url, json={"idempotency_key": "x", "target_words": 500, "total_words": 3_000_000}).status_code == 422
+    monkeypatch.delenv("LLM_API_KEY")
+    assert client.post(url, json={"idempotency_key": "x"}).status_code == 409
+    assert not mock
+
+
+def test_contracts_and_exact_recall_timing():
+    spans = volume_ranges(1, 500)
+    assert [n for span in spans for n in range(span["start"], span["end"] + 1)] == list(range(1, 501))
+    value = fixture.object_for({"stage": "book_plan", "volume_ranges": spans})
+    plan = checked_plan(value, 1, 500)
+    threads = new_threads(plan)
+    event = {"id": "F1", "status": "planted", "quote": "一把铜钥匙"}
+    threads = advance_threads(threads, [event], 1)
+    assert "payoff" not in relevant_threads(threads, 2, 2)[0]
+    with pytest.raises(ValueError):
+        advance_threads(threads, [{**event, "status": "resolved"}], 2)
+    with pytest.raises(ValueError):
+        advance_threads([{**threads[0], "plant": 50, "status": "planned"}], [event], 4)
+    with pytest.raises(ValueError):
+        advance_threads(threads, [{**event, "id": "ghost"}], 500)
+    with pytest.raises(ValueError, match="重复"):
+        check_repetition("可疑段落" * 180, [])
+    with pytest.raises(ValueError):
+        checked_plan({**value, "characters": [{"name": "不会泄露"}]}, 1, 500)
+    with pytest.raises(ValueError):
+        checked_arc({}, 1, 8, 1)
+    assert bounded({"recalled_notes": ["否" * 30000]}) == {"recalled_notes": []}
+
+
+@pytest.mark.parametrize("total,base", [(1000, 5000), (1_000_000, 2000), (3_000_000, 5000), (54321, 750), (1_000_000, 500)])
+def test_measured_total_is_covered_even_if_every_chapter_hits_lower_bound(total, base):
+    chapters = math.ceil(total / base)
+    written = 0
+    for remaining in range(chapters, 0, -1):
+        target = chapter_target(total, written, remaining)
+        assert 300 <= target <= 6000
+        written += word_bounds(target)[0]
+        assert total - written <= 5400 * (remaining - 1)
+    assert written >= total

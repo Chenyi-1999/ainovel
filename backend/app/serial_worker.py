@@ -1,0 +1,288 @@
+"""Run one fair unit of long-form work, with no database locks held over HTTP."""
+import hashlib
+from contextlib import contextmanager
+from datetime import timedelta
+
+from sqlalchemy import delete, select
+
+from . import gateway
+from .db import Chapter, Job, Novel, SerialArc, SerialNote, SerialRun, SerialState, Session, now
+from .length import count_body_words, require_word_range
+from .serial_api import stop, topology_matches
+from .serial_context import make_context
+from .serial_plan import (ARC_GUIDE, NOTE_GUIDE, PLAN_GUIDE, chapter_target, check_repetition,
+                          checked_arc, checked_note, checked_plan, new_threads, packed, volume_ranges)
+from .worker import JSON_SYSTEM, Cancelled, Superseded, lock_job, write_chapter
+
+
+@contextmanager
+def owned(job, *, book_lock=False):
+    """Consistent Novel → Job lock ordering, short fenced commits."""
+    with Session() as db:
+        if book_lock:
+            db.scalar(select(Novel.id).where(Novel.id == job.novel_id).with_for_update())
+        live = lock_job(db, job.id, job.owner_token)
+        if live.cancel_requested:
+            raise Cancelled()
+        run = db.get(SerialRun, job.id)
+        yield db, live, run
+        db.commit()
+
+
+def reserve(job, phase):
+    """Persist a conservative upper bound before a request, even on timeout/crash."""
+    with owned(job) as (_, live, _run):
+        used = live.result["calls_used"]
+        if used >= live.payload["max_calls"]:
+            stop(live, "paused", "已达到本轮调用上限，请核对用量并增加累计上限后继续")
+            blocked = True
+        else:
+            live.result = {**live.result, "phase": phase, "calls_used": used + 1, "reason": ""}
+            live.lease_until = now() + timedelta(minutes=10)
+            blocked = False
+    if blocked:
+        raise Superseded()
+
+
+def yield_queue(live, phase):
+    """One chapter cannot monopolize the queue; accounting survives reclaims."""
+    live.status, live.lease_until, live.owner_token = "pending", None, ""
+    live.updated_at = now()
+    live.result = {**live.result, "phase": phase, "reason": "", "attempt": 0}
+    if live.result["calls_used"] >= live.payload["max_calls"]:
+        stop(live, "paused", "已达到本轮调用上限，请核对用量并增加累计上限后继续")
+
+
+def handle_failure(db, live, exc):
+    # Retry only a bounded set of failures. Never return raw provider/ORM diagnostics.
+    attempt = live.result.get("attempt", 0)
+    message = str(exc) if type(exc) is ValueError else ""
+    known = ("模型", "接口", "服务器无法", "本章", "分节", "人物", "写作", "章节", "记忆", "连续性",
+             "副本", "分卷", "全书", "检测", "伏笔", "资料", "有效", "长篇", "正文", "尚未")
+    if not message.startswith(known) or "\n" in message:
+        message = "长篇处理未完成，已保留进度。请核对模型配置或稍后继续。"
+    message = message[:300]
+    transient = message.startswith(("模型接口限流", "模型接口响应超时", "服务器无法连接模型网关", "模型接口返回异常"))
+    repairable = message.startswith(("模型返回的", "模型必须", "模型没有返回", "分卷数量", "副本细纲", "伏笔",
+                                     "章节正文字数", "连续性笔记", "本章包含重复", "本章与近期", "检测到较长",
+                                     "模型返回重复", "模型返回不完整", "审稿修订", "本章分节过长", "本章含不可保存字符"))
+    if message.startswith(("章节正文字数", "本章包含重复", "本章与近期", "检测到较长", "本章分节过长", "本章含不可保存字符")):
+        # An invalid whole draft cannot be replayed indefinitely as the next draft.
+        db.get(SerialRun, live.id).staging = {}
+        live.result = {**live.result, "saved_sections": 0, "review_ready": False}
+    if (transient or repairable) and attempt < 2 and live.result["calls_used"] < live.payload["max_calls"]:
+        delay = (20 if transient else 2) * (attempt + 1)
+        live.status, live.owner_token = "pending", ""
+        live.lease_until = now() + timedelta(seconds=delay)
+        live.result = {**live.result, "attempt": attempt + 1,
+                       "reason": f"{message} {delay} 秒后自动重试（{attempt + 1}/2，计入上限）"}
+        return
+    if live.result["calls_used"] >= live.payload["max_calls"]:
+        stop(live, "paused", f"{message} 已达到调用上限，请增加累计上限后继续。")
+    else:
+        stop(live, "failed", "已保留进度，排查后可继续")
+        live.error = message
+
+
+def completion(job, phase, purpose, guide, data, tokens):
+    correction = ""
+    if job.result.get("attempt"):
+        correction = "上次未通过校验。再次核实字段、范围、编号和引文，只交付要求的对象。"
+    prompt = guide + correction + "\n" + packed(data)
+    if len(prompt) + len(JSON_SYSTEM) > 48000:
+        raise ValueError("本章资料超过单次处理上限，请缩短后重试")
+    reserve(job, phase)
+    return gateway.parse_json(gateway.complete(job.novel_id, job.id, purpose, prompt, JSON_SYSTEM,
+                                                max_tokens=tokens))
+
+
+def plan_book(job, ctx):
+    start = job.result["start_number"]
+    data = {"stage": "book_plan", "context": ctx, "target_words": job.payload["total_words"],
+            "chapter_count": job.count, "volume_ranges": volume_ranges(start, job.count)}
+    value = completion(job, "生成大纲、世界观与写作风格", "outline", PLAN_GUIDE, data, 15000)
+    plan = checked_plan(value, start, job.count)
+    with owned(job, book_lock=True) as (db, live, run):
+        book = db.get(Novel, job.novel_id)
+        if book.context_revision != run.context_revision or not topology_matches(db, live):
+            raise ValueError("资料已更改，请刷新创作资料")
+        run.plan, run.threads = plan, new_threads(plan)
+        if book.title in ("", "未命名小说"):
+            book.title = plan["title"]
+        if not book.outline:
+            book.outline = plan
+            book.planned_chapters = max(book.planned_chapters if start > 1 else 0, start + live.count - 1)
+        book.context_revision += 1
+        run.context_revision = book.context_revision
+        live.result = {**live.result, "plan_ready": True, "phase": "全书规划已生成", "attempt": 0}
+        if run.pause_at == -1:
+            stop(live, "paused", "规划已完成。核对风格、分卷和伏笔后可继续写作。")
+        else:
+            yield_queue(live, "等待规划第一个副本")
+
+
+def plan_arc(job, ctx, number, end, volume):
+    data = {"stage": "arc_plan", "context": ctx, "chapter_numbers": list(range(number, end + 1))}
+    value = completion(job, f"规划第 {number}–{end} 章副本与小情节", "outline", ARC_GUIDE, data, 10000)
+    arc = checked_arc(value, number, end, volume)
+    with owned(job) as (db, live, _run):
+        db.add(SerialArc(job_id=job.id, novel_id=job.novel_id, start=number, end=end, plan=arc))
+        yield_queue(live, f"等待写作第 {number} 章")
+
+
+def digest(content):
+    return hashlib.sha256("".join(content.split()).encode()).hexdigest()
+
+
+def stage(job, data):
+    encoded = packed(data)
+    try:
+        encoded.encode("utf8")
+        if "\\u0000" in encoded:
+            raise ValueError()
+    except ValueError:
+        raise ValueError("本章含不可保存字符，已停止写作") from None
+    if (len(encoded) > 14000 or len(data.get("title", "")) > 240 or
+            any(len(scene) > max(2400, budget * 3) for scene, budget in
+                zip(data.get("scenes", []), data.get("budgets", [])))):
+        raise ValueError("本章分节过长，已停止写作")
+    with owned(job) as (_, live, run):
+        run.staging = data
+        live.result = {**live.result, "saved_sections": len(data.get("scenes", [])),
+                       "review_ready": "draft" in data}
+
+
+def extract(job, number, draft, threads, close_arc, history):
+    hints = [{k: row[k] for k in ("id", "status", "title", "clue", "plant", "due", "payoff")
+              if k != "payoff" or row["due"] <= number}
+             for row in threads if row["status"] != "resolved" and row["plant"] <= number]
+    data = {"stage": "continuity", "number": number, "title": draft["title"], "content": draft["content"],
+            "active_threads": hints, "close_arc": close_arc, "prior_summaries": history if close_arc else []}
+    value = completion(job, f"第 {number} 章 · 核对记忆与伏笔", "confirm", NOTE_GUIDE, data, 6500)
+    note, next_threads = checked_note(value, draft["content"], threads, number)
+    note["milestone"] = (note["milestone"] or note["summary"]) if close_arc else ""
+    return note, next_threads
+
+
+def record_states(db, row):
+    db.flush()
+    db.execute(delete(SerialState).where(SerialState.note_id == row.id))
+    for state in row.states:
+        db.add(SerialState(note_id=row.id, novel_id=row.novel_id, number=row.number, **state))
+
+
+def write_one(job, inputs):
+    number, ctx, staged, threads, close_arc, history, recent = inputs
+    target = chapter_target(job.payload["total_words"], job.result["words"], job.count - job.current)
+    final = job.current + 1 == job.count
+    draft = staged.get("draft")
+    if not draft:
+        title, content, report, length = write_chapter(
+            job, ctx, number, target=target, staged=staged,
+            reserve=lambda phase: reserve(job, phase), on_scene=lambda state: stage(job, state), finale=final)
+        require_word_range(content, target)
+        try:
+            content.encode("utf8")
+        except ValueError:
+            raise ValueError("本章含不可保存字符，已停止写作") from None
+        check_repetition(content, recent)
+        with Session() as db:
+            if db.scalar(select(SerialNote.id).where(SerialNote.novel_id == job.novel_id,
+                         SerialNote.digest == digest(content), SerialNote.stale.is_(False)).limit(1)):
+                raise ValueError("检测到较长文字重复，未提交该章")
+        draft = {"title": title, "content": content, "report": report[:1200], "length": length}
+        stage(job, {"number": number, "target": target, "draft": draft})
+    elif staged["number"] != number or staged["target"] != target:
+        raise ValueError("本章缓存与进度不符，请刷新创作资料")
+    note, next_threads = extract(job, number, draft, threads, close_arc, history)
+    with owned(job, book_lock=True) as (db, live, run):
+        book = db.get(Novel, job.novel_id)
+        if (book.context_revision != run.context_revision or not topology_matches(db, live)
+                or live.current != job.current or number != live.result["start_number"] + live.current):
+            raise ValueError("资料或章节已变更，不能保存旧结果")
+        words = require_word_range(draft["content"], target)
+        total = live.result["words"] + words
+        if final and total < job.payload["total_words"]:
+            raise ValueError("全书实际字数不足，未标记完成")
+        chapter = Chapter(novel_id=job.novel_id, number=number, title=draft["title"], content=draft["content"])
+        db.add(chapter)
+        db.flush()
+        row = SerialNote(job_id=job.id, novel_id=job.novel_id, chapter_id=chapter.id, number=number,
+                         source_revision=chapter.revision, words=words, digest=digest(chapter.content), **note)
+        db.add(row)
+        record_states(db, row)
+        run.threads, run.staging = next_threads, {}
+        book.updated_at = now()
+        live.current += 1
+        pending = sum(t["status"] != "resolved" and t["due"] <= number for t in next_threads)
+        live.result = {**live.result, "words": total, "phase": f"第 {number} 章已保存", "attempt": 0,
+                       "report": draft["report"], "review_ready": False, "saved_sections": 0,
+                       "overdue_threads": pending,
+                       "last_length": {**draft["length"], "final_words": words, "chapter_id": chapter.id}}
+        if final:
+            reason = f"还有 {pending} 条伏笔缺少回收证据，请复核。" if pending else "本轮已达目标，请审阅草稿。"
+            stop(live, "succeeded", reason)
+        elif live.current == run.pause_at:
+            stop(live, "paused", "试写已完成。核对正文后可继续，或调整设定再续写。")
+        else:
+            yield_queue(live, f"准备第 {number + 1} 章")
+
+
+def refresh_note(job, old, threads, history):
+    number, chapter_id, revision, title, content, close_arc = old
+    note, next_threads = extract(job, number, {"title": title, "content": content}, threads, close_arc, history)
+    with owned(job, book_lock=True) as (db, live, run):
+        chapter = db.get(Chapter, chapter_id)
+        if chapter.revision != revision or run.context_revision != db.get(Novel, job.novel_id).context_revision:
+            raise ValueError("正文又有变更，不能更新旧笔记")
+        row = db.scalar(select(SerialNote).where(SerialNote.job_id == job.id, SerialNote.chapter_id == chapter_id))
+        for key, value in note.items():
+            setattr(row, key, value)
+        row.stale, row.source_revision = False, revision
+        row.words, row.digest = count_body_words(content), digest(content)
+        record_states(db, row)
+        run.threads = next_threads
+        yield_queue(live, f"已按现有正文更新第 {number} 章笔记")
+
+
+def previous_summaries(db, job_id, number):
+    rows = db.execute(select(SerialNote.number, SerialNote.summary).where(
+        SerialNote.job_id == job_id, SerialNote.stale.is_(False), SerialNote.number < number)
+        .order_by(SerialNote.number.desc()).limit(7)).all()
+    return [{"number": n, "summary": summary} for n, summary in reversed(rows)]
+
+
+def run_step(job: Job):
+    """Yield between phases, after each refreshed note and after each saved chapter."""
+    number = job.result["start_number"] + job.current
+    with Session() as db:
+        book, run = db.get(Novel, job.novel_id), db.get(SerialRun, job.id)
+        if not book or not run:
+            raise Superseded()
+        if book.context_revision != run.context_revision or not topology_matches(db, job):
+            raise ValueError("资料已更改，请核对原稿并刷新创作资料")
+        if not run.plan:
+            fn, args = plan_book, (make_context(db, book, job, run, number),)
+        else:
+            stale = db.scalar(select(SerialNote).where(SerialNote.job_id == job.id,
+                              SerialNote.stale.is_(True)).order_by(SerialNote.number).limit(1))
+            if stale:
+                source = db.get(Chapter, stale.chapter_id)
+                old = (source.number, source.id, source.revision, source.title, source.content, bool(stale.milestone))
+                fn, args = refresh_note, (old, run.threads, previous_summaries(db, job.id, source.number))
+            else:
+                arc = db.scalar(select(SerialArc).where(SerialArc.job_id == job.id,
+                                SerialArc.stale.is_(False), SerialArc.start <= number,
+                                SerialArc.end >= number).order_by(SerialArc.start.desc()).limit(1))
+                if not arc:
+                    volume = next(item for item in run.plan["volumes"] if item["start"] <= number <= item["end"])
+                    end = min(number + 7, volume["end"])
+                    ctx = make_context(db, book, job, run, number, end=end)
+                    fn, args = plan_arc, (ctx, number, end, volume["number"])
+                else:
+                    ctx = make_context(db, book, job, run, number, arc=arc.plan)
+                    recent = db.scalars(select(Chapter.content).where(Chapter.novel_id == job.novel_id,
+                                        Chapter.number < number).order_by(Chapter.number.desc()).limit(3)).all()
+                    history = previous_summaries(db, job.id, number) if number == arc.end else []
+                    fn, args = write_one, ((number, ctx, run.staging, run.threads, number == arc.end, history, recent),)
+    fn(job, *args)

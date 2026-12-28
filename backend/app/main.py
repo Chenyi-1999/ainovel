@@ -6,12 +6,13 @@ from typing import Literal
 from fastapi import Depends, FastAPI, HTTPException, Query, Request, Response
 from fastapi.responses import PlainTextResponse
 from pydantic import BaseModel, Field
-from sqlalchemy import delete, func, select, text
+from sqlalchemy import case, delete, func, select, text
 from sqlalchemy.exc import IntegrityError
 
-from . import gateway
+from . import gateway, provider
+from .serial_api import router as serial_router, serial_public
 from .auth import COOKIE, check_origin, issue_session, require_auth, verify_password
-from .db import Chapter, Job, Memory, Novel, Session, Setting, Usage, Version, PromptTemplate, PromptRevision, StoryEntity, StoryRelation, Foreshadow, initialize, serialize
+from .db import Chapter, Job, Memory, Novel, Session, Setting, Usage, Version, PromptTemplate, PromptRevision, StoryEntity, StoryRelation, Foreshadow, SerialRun, SerialArc, SerialNote, SerialState, initialize, serialize
 from .dependencies import database
 from .prompts import router as prompt_router, selected_snapshot
 from .story import router as story_router, bump_context, fingerprint
@@ -28,6 +29,8 @@ async def lifespan(app):
 app = FastAPI(title="小说生产工作台", lifespan=lifespan, docs_url=None, redoc_url=None)
 app.include_router(prompt_router)
 app.include_router(story_router)
+app.include_router(provider.router)
+app.include_router(serial_router)
 
 
 @app.middleware("http")
@@ -144,7 +147,7 @@ def delete_novel(novel_id: str, db=Depends(database)):
     db.execute(delete(Version).where(Version.chapter_id.in_(ids)))
     prompt_ids = select(PromptTemplate.id).where(PromptTemplate.novel_id == novel_id)
     db.execute(delete(PromptRevision).where(PromptRevision.prompt_id.in_(prompt_ids)))
-    for model in (StoryRelation, Foreshadow, StoryEntity, PromptTemplate, Memory, Usage, Job, Chapter):
+    for model in (SerialState, SerialNote, SerialArc, SerialRun, StoryRelation, Foreshadow, StoryEntity, PromptTemplate, Memory, Usage, Job, Chapter):
         db.execute(delete(model).where(model.novel_id == novel_id))
     db.delete(row)
     db.commit()
@@ -152,9 +155,18 @@ def delete_novel(novel_id: str, db=Depends(database)):
 
 
 @app.get("/api/novels/{novel_id}/chapters", dependencies=auth)
-def chapters(novel_id: str, db=Depends(database)):
+def chapters(novel_id: str, summary: bool = False, db=Depends(database)):
     get_or_404(db, Novel, novel_id)
+    if summary:
+        columns = [column for column in Chapter.__table__.columns if column.name != "content"]
+        return [dict(row) for row in db.execute(select(*columns).where(
+            Chapter.novel_id == novel_id).order_by(Chapter.number)).mappings()]
     return [serialize(row) for row in db.scalars(select(Chapter).where(Chapter.novel_id == novel_id).order_by(Chapter.number))]
+
+
+@app.get("/api/chapters/{chapter_id}", dependencies=auth)
+def single_chapter(chapter_id: str, db=Depends(database)):
+    return serialize(get_or_404(db, Chapter, chapter_id))
 
 
 class ChapterInput(BaseModel):
@@ -221,6 +233,7 @@ def skills():
 
 @app.post("/api/novels/{novel_id}/jobs", dependencies=auth)
 def create_job(novel_id: str, body: JobInput, db=Depends(database)):
+    provider.lock_configuration(db)
     book = get_or_404(db, Novel, novel_id)
     db.refresh(book, with_for_update=True)
     request_fingerprint = fingerprint(body.model_dump(exclude={"idempotency_key"}))
@@ -270,12 +283,15 @@ def create_job(novel_id: str, body: JobInput, db=Depends(database)):
 @app.get("/api/novels/{novel_id}/jobs", dependencies=auth)
 def jobs(novel_id: str, db=Depends(database)):
     get_or_404(db, Novel, novel_id)
-    return [serialize(row) for row in db.scalars(select(Job).where(Job.novel_id == novel_id).order_by(Job.created_at.desc()).limit(100))]
+    priority = case((Job.status.in_(("pending", "running")), 0),
+                    ((Job.kind == "serial") & Job.status.in_(("paused", "failed", "cancelled")), 1), else_=2)
+    return [serial_public(row) for row in db.scalars(select(Job).where(
+        Job.novel_id == novel_id).order_by(priority, Job.created_at.desc()).limit(100))]
 
 
 @app.get("/api/jobs/{job_id}", dependencies=auth)
 def job(job_id: str, db=Depends(database)):
-    return serialize(get_or_404(db, Job, job_id))
+    return serial_public(get_or_404(db, Job, job_id))
 
 
 @app.post("/api/jobs/{job_id}/cancel", dependencies=auth)
@@ -288,12 +304,15 @@ def cancel_job(job_id: str, db=Depends(database)):
         if row.status == "pending":
             row.status = "cancelled"
     db.commit()
-    return serialize(row)
+    return serial_public(row)
 
 
 @app.post("/api/jobs/{job_id}/retry", dependencies=auth)
 def retry_job(job_id: str, db=Depends(database)):
+    provider.lock_configuration(db)
     row = get_or_404(db, Job, job_id)
+    if row.kind == "serial":
+        raise HTTPException(409, "请在长篇写作中核对进度和调用上限后继续")
     if row.status not in ("failed", "cancelled"):
         raise HTTPException(409, "只有失败或停止的任务可以重试")
     assert_idle(db, row.novel_id)
@@ -327,11 +346,16 @@ class SettingsPatch(BaseModel):
 
 @app.get("/api/settings", dependencies=auth)
 def settings():
-    return {**gateway.settings(), "has_api_key": bool(os.getenv("LLM_API_KEY"))}
+    try:
+        return {**gateway.settings(), "has_api_key": gateway.has_api_key()}
+    except ValueError:
+        raise HTTPException(503, "模型配置无法读取，请检查接口与安全配置目录") from None
 
 
 @app.patch("/api/settings", dependencies=auth)
 def patch_settings(body: SettingsPatch, db=Depends(database)):
+    provider.lock_configuration(db)
+    provider.assert_no_active_jobs(db)
     value = body.model_dump(exclude_none=True)
     if "base_url" in value:
         try:
@@ -342,7 +366,10 @@ def patch_settings(body: SettingsPatch, db=Depends(database)):
     if not row:
         row = Setting(id=1, value={})
         db.add(row)
-    row.value = {**row.value, **value}
+    try:
+        row.value = gateway.updated_settings(row.value, value)
+    except ValueError:
+        raise HTTPException(422, "模型选项无效，请使用正确的模型名称") from None
     db.commit()
     return settings()
 
@@ -360,10 +387,14 @@ def models():
 @app.get("/api/novels/{novel_id}/usage", dependencies=auth)
 def usage(novel_id: str, db=Depends(database)):
     get_or_404(db, Novel, novel_id)
-    rows = db.scalars(select(Usage).where(Usage.novel_id == novel_id).order_by(Usage.created_at.desc())).all()
-    return {"input_tokens": sum(row.input_tokens for row in rows), "output_tokens": sum(row.output_tokens for row in rows),
-            "estimated_cost": sum(row.estimated_cost for row in rows), "requests": len(rows),
-            "records": [serialize(row) for row in rows[:100]]}
+    stats = db.execute(select(func.sum(Usage.input_tokens), func.sum(Usage.output_tokens),
+                              func.sum(Usage.estimated_cost), func.count(Usage.id))
+                       .where(Usage.novel_id == novel_id)).one()
+    rows = db.scalars(select(Usage).where(Usage.novel_id == novel_id)
+                      .order_by(Usage.created_at.desc()).limit(100))
+    return {"input_tokens": stats[0] or 0, "output_tokens": stats[1] or 0,
+            "estimated_cost": stats[2] or 0, "requests": stats[3],
+            "records": [serialize(row) for row in rows]}
 
 
 @app.get("/api/novels/{novel_id}/export", dependencies=auth)

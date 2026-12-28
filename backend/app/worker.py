@@ -9,7 +9,7 @@ import time
 from datetime import timedelta
 
 import redis
-from sqlalchemy import func, select
+from sqlalchemy import func, or_, select
 
 from . import gateway
 from .db import Chapter, Job, Memory, Novel, Session, initialize, now, uid
@@ -52,7 +52,9 @@ def claim_job():
         for row in expired:
             row.status = "cancelled" if row.cancel_requested else "pending"
         db.flush()
-        job = db.scalar(select(Job).where(Job.status == "pending").order_by(Job.created_at)
+        job = db.scalar(select(Job).where(Job.status == "pending",
+                            or_(Job.kind != "serial", Job.lease_until.is_(None), Job.lease_until <= now()))
+                        .order_by(Job.updated_at, Job.created_at)
                         .with_for_update(skip_locked=True).limit(1))
         if not job:
             db.commit()
@@ -104,12 +106,16 @@ def template_instruction(job):
     return ("作者选择的创作模板：\n" + snapshot["rendered"] + "\n以下为服务端任务及输出契约：\n") if snapshot else ""
 
 
-def write_chapter(job, ctx, number):
-    target = job.payload.get("target_words", 2000)
+def write_chapter(job, ctx, number, *, target=None, staged=None, reserve=None, on_scene=None, finale=False):
+    target = target if target is not None else job.payload.get("target_words", 2000)
+    staged = staged or {}
     minimum, maximum = word_bounds(target)
     count = scene_count(target)
-    budgets, scenes = [], []
-    title = ""
+    budgets, scenes = list(staged.get("budgets", [])), list(staged.get("scenes", []))
+    title = staged.get("title", "")
+    if staged and (staged.get("target") != target or staged.get("number") != number
+                   or not len(scenes) == len(budgets) <= count):
+        raise ValueError("分节进度与当前章节不匹配，已暂停本章")
     length_contract = (f"全章正文字数目标 {target} 字，允许范围 {minimum}–{maximum} 字（含上下限）。"
                        "按 Unicode 码点计数，排除所有空白，标点、数字、字母均计入；标题不计入。"
                        "分节生成调用不要求单节达到全章范围，本次分节按局部预算写作。"
@@ -119,7 +125,7 @@ def write_chapter(job, ctx, number):
                       "分节预算只用于规划，最终只以全章总字数验收。正文不含分节标签、标题、提纲、审稿说明或自报字数。")
     # Exactly one bounded generation per section; no recursive expansion or
     # intermediate Chapter writes. Even an oversized draft gets its closing part.
-    for index in range(1, count + 1):
+    for index in range(len(scenes) + 1, count + 1):
         generated_words = sum(count_body_words(scene) for scene in scenes)
         budget = next_scene_budget(target, generated_words, count - index + 1)
         budgets.append(budget)
@@ -127,6 +133,13 @@ def write_chapter(job, ctx, number):
                 "首节：承接前章，建立本章冲突；不要提前结束全章。" if index == 1 else
                 "末节：承接完整前文，完成本章转折与收束，留下后续钩子。" if index == count else
                 "中间节：延续本章冲突与行动，推进转折；不要提前结束全章。")
+        if job.kind == "serial":
+            role = role.replace("留下后续钩子", "依照本章结尾设计，自然停笔，不强加悬念")
+            role += ("严格落实 current_beat 的行动与后果，按 style 的声音、节奏和对话写作。"
+                     "跨章笔记只用于连续性，不能把未发生的计划或秘密写成人物已知。"
+                     "不要重复前文解释，避免照抄最近章节和样例。")
+            if finale:
+                role += "这是全书收官章，兑现主线与应回收伏笔，表现选择的代价，最后一节明确完结，无新悬念。"
         local_contract = (f"当前仅写第 {index} 节，本节目标 {budget} 字。已生成 {generated_words} 字，"
                           f"包含本节还剩 {count - index + 1} 节。" + role)
         write_contract = ("仅返回 JSON " + dump({"title": "章节标题", "scenes": [{"id": index, "content": "该节完整正文"}]}) +
@@ -139,7 +152,12 @@ def write_chapter(job, ctx, number):
                   dump({"context": ctx, "title": title, "section_id": index, "section_count": count,
                         "section_target_words": budget, "generated_words": generated_words,
                         "previous_scenes": [{"id": prior, "content": scene} for prior, scene in enumerate(scenes, 1)]}))
-        checkpoint(job)
+        if reserve:
+            if len(prompt) + len(JSON_SYSTEM + length_contract + scene_contract + local_contract + write_contract) > 48000:
+                raise ValueError("本章分节过长，无法继续写作")
+            reserve(f"第 {number} 章 · 写作 {index}/{count}")
+        else:
+            checkpoint(job)
         output = gateway.parse_json(gateway.complete(job.novel_id, job.id, "write", prompt,
             JSON_SYSTEM + length_contract + scene_contract + local_contract + write_contract,
             max_tokens=min(18000, budget * 3 + 5000)))
@@ -151,6 +169,9 @@ def write_chapter(job, ctx, number):
         if index == 1:
             title = output["title"]
         scenes.append(entries[index])
+        if on_scene:
+            on_scene({"number": number, "target": target, "title": title,
+                      "budgets": budgets.copy(), "scenes": scenes.copy()})
         print("Chapter length metadata: " + dump({"phase": "section", "section_id": index,
               "target_words": target, "section_budget": budget, "section_words": count_body_words(scenes[-1]),
               "actual_words": generated_words + count_body_words(scenes[-1])}), flush=True)
@@ -166,21 +187,33 @@ def write_chapter(job, ctx, number):
         length_status = f"首稿实测 {draft_words} 字，超出上限 {draft_words - maximum} 字，超出目标 {draft_words - target} 字，必须压缩。"
     else:
         length_status = f"首稿实测 {draft_words} 字，已在允许范围内；修订后仍须保持在此范围。"
-    checkpoint(job)
+
     # One bounded review-and-repair call. Replacements never append to a section.
     review_contract = ('仅返回 JSON {"report":"简短审稿结论","replacements":[{"id":1,"content":"该节完整替换正文"}]}。'
                        '只列出需要修改的分节；每个编号至多一次，只能使用已有编号。列出的正文整体替换该节，不是追加；未列出的节保留原文。'
                        '禁止顶层 content、scenes 或其他字段，替换正文必须非空且完整。'
                        '首稿超出允许范围时必须修正足够多的分节使全章达标，不能只在报告声称达标。'
                        '只有篇幅达标且无需修改时 replacements 才返回空数组。')
-    review = gateway.parse_json(gateway.complete(job.novel_id, job.id, "audit",
-        template_instruction(job) + "审查下列全章的严重设定冲突、人物矛盾和前文重复。必要时直接修订，最多修订一次。" +
+    if job.kind == "serial":
+        review_contract += ("核对实际行动是否满足本章小情节，人物状态、视角和语言是否连贯，"
+                            "伏笔是否按计划出现，是否重复前文，直接修正有问题的分节。")
+        if finale:
+            review_contract += "这是全书终章，结尾必须收束，禁止制造新的悬念。"
+    audit_prompt = (template_instruction(job) + "审查下列全章的严重设定冲突、人物矛盾和前文重复。必要时直接修订，最多修订一次。" +
         length_contract + scene_contract + length_status + review_contract + "\n" +
         dump({"context": ctx, "title": title, "target_words": target, "min_words": minimum, "max_words": maximum,
               "draft_words": draft_words, "target_deficit": target - draft_words,
               "scenes": [{"id": index, "target_words": budget, "actual_words": actual, "content": scene}
-                         for index, (budget, actual, scene) in enumerate(zip(budgets, draft_scene_words, scenes), 1)]}),
-        JSON_SYSTEM + length_contract + scene_contract + review_contract, max_tokens=min(18000, target * 3 + 5000)))
+                         for index, (budget, actual, scene) in enumerate(zip(budgets, draft_scene_words, scenes), 1)]}))
+    audit_system = JSON_SYSTEM + length_contract + scene_contract + review_contract
+    if reserve:
+        if len(audit_prompt) + len(audit_system) > 48000:
+            raise ValueError("本章分节过长，无法审读")
+        reserve(f"第 {number} 章 · 整章审读")
+    else:
+        checkpoint(job)
+    review = gateway.parse_json(gateway.complete(job.novel_id, job.id, "audit",
+        audit_prompt, audit_system, max_tokens=min(18000, target * 3 + 5000)))
     if set(review) != {"report", "replacements"} or not isinstance(review.get("report"), str):
         raise ValueError("审稿修订结果的分节合同不正确，未保存；请重试")
     replacements = require_replacements(review["replacements"], count)
@@ -269,6 +302,10 @@ def run_job(job_id, token):
                     job.status = "cancelled"
                     db.commit()
                     return
+                if job.kind == "serial":
+                    # Do not hold the claim lock across planning or model calls.
+                    db.commit()
+                    break
                 if job.current >= job.count:
                     job.status = "succeeded"
                     db.commit()
@@ -322,6 +359,9 @@ def run_job(job_id, token):
                 db.commit()
                 if live.status == "succeeded":
                     return
+        from .serial_worker import run_step
+        with gateway.fixed_provider():
+            run_step(job)
     except Superseded:
         return
     except Exception as exc:
@@ -329,6 +369,11 @@ def run_job(job_id, token):
             try:
                 live = lock_job(db, job_id, token)
             except Superseded:
+                return
+            if live.kind == "serial" and not live.cancel_requested and not isinstance(exc, Cancelled):
+                from .serial_worker import handle_failure
+                handle_failure(db, live, exc)
+                db.commit()
                 return
             live.status = "cancelled" if live.cancel_requested or isinstance(exc, Cancelled) else "failed"
             # Only our controlled ValueError messages reach the browser.
@@ -357,4 +402,7 @@ def main():
 
 
 if __name__ == "__main__":
+    # Avoid duplicate module identities for lease/ownership exception classes.
+    import sys
+    sys.modules["app.worker"] = sys.modules[__name__]
     main()

@@ -100,6 +100,65 @@ class Job(Base):
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now, onupdate=now)
 
 
+class SerialRun(Base):
+    """Private checkpoints. Never part of the normal job polling payload."""
+    __tablename__ = "serial_runs"
+    job_id: Mapped[str] = mapped_column(ForeignKey("jobs.id", ondelete="CASCADE"), primary_key=True)
+    novel_id: Mapped[str] = mapped_column(ForeignKey("novels.id", ondelete="CASCADE"), index=True)
+    context_revision: Mapped[int] = mapped_column(Integer)
+    plan: Mapped[dict] = mapped_column(JSON, default=dict)
+    threads: Mapped[list] = mapped_column(JSON, default=list)
+    staging: Mapped[dict] = mapped_column(JSON, default=dict)
+    pause_at: Mapped[int] = mapped_column(Integer, default=0)
+
+
+class SerialArc(Base):
+    __tablename__ = "serial_arcs"
+    __table_args__ = (Index("ix_serial_arc_window", "job_id", "start"),)
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=uid)
+    job_id: Mapped[str] = mapped_column(ForeignKey("jobs.id", ondelete="CASCADE"))
+    novel_id: Mapped[str] = mapped_column(ForeignKey("novels.id", ondelete="CASCADE"), index=True)
+    start: Mapped[int] = mapped_column(Integer)
+    end: Mapped[int] = mapped_column(Integer)
+    plan: Mapped[dict] = mapped_column(JSON)
+    stale: Mapped[bool] = mapped_column(Boolean, default=False)
+
+
+class SerialNote(Base):
+    """Machine continuity, never an author-approved Memory or confirmation."""
+    __tablename__ = "serial_notes"
+    __table_args__ = (Index("ix_serial_history", "novel_id", "number", unique=True),
+                      Index("ix_serial_recall", "job_id", "stale", "number"),
+                      Index("ix_serial_duplicate", "novel_id", "digest"))
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=uid)
+    novel_id: Mapped[str] = mapped_column(ForeignKey("novels.id", ondelete="CASCADE"))
+    job_id: Mapped[str] = mapped_column(ForeignKey("jobs.id", ondelete="CASCADE"))
+    chapter_id: Mapped[str] = mapped_column(ForeignKey("chapters.id", ondelete="CASCADE"), unique=True)
+    number: Mapped[int] = mapped_column(Integer)
+    source_revision: Mapped[int] = mapped_column(Integer)
+    words: Mapped[int] = mapped_column(Integer)
+    digest: Mapped[str] = mapped_column(String(64))
+    summary: Mapped[str] = mapped_column(Text)
+    quote: Mapped[str] = mapped_column(Text)
+    states: Mapped[list] = mapped_column(JSON, default=list)
+    events: Mapped[list] = mapped_column(JSON, default=list)
+    milestone: Mapped[str] = mapped_column(Text, default="")
+    stale: Mapped[bool] = mapped_column(Boolean, default=False)
+
+
+class SerialState(Base):
+    """Searchable projection of cited character/item state, linked to its note."""
+    __tablename__ = "serial_states"
+    __table_args__ = (Index("ix_serial_state_name", "novel_id", "name", "number"),)
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=uid)
+    note_id: Mapped[str] = mapped_column(ForeignKey("serial_notes.id", ondelete="CASCADE"), index=True)
+    novel_id: Mapped[str] = mapped_column(ForeignKey("novels.id", ondelete="CASCADE"))
+    number: Mapped[int] = mapped_column(Integer)
+    name: Mapped[str] = mapped_column(String(120))
+    state: Mapped[str] = mapped_column(Text)
+    quote: Mapped[str] = mapped_column(Text)
+
+
 class Setting(Base):
     __tablename__ = "settings"
     id: Mapped[int] = mapped_column(Integer, primary_key=True, default=1)

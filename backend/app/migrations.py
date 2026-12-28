@@ -7,7 +7,7 @@ from sqlalchemy import inspect, text
 
 from .db import Base
 
-SCHEMA_VERSION = 2
+SCHEMA_VERSION = 3
 
 
 def migrate(engine):

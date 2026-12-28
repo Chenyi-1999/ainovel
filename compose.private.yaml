@@ -1,0 +1,17 @@
+# Local/workstation entry via SSH or a trusted HTTPS proxy only. Never publish the
+# trusted listener on a public interface. Requires Compose 2.24.4 or newer.
+services:
+  web:
+    ports: !override
+      - "127.0.0.1:${APP_PORT:-18110}:8081"
+  api:
+    environment:
+      LLM_PROVIDER_FILE: /private-provider/provider.json
+      LLM_PROVIDER_TRUST_PROXY: "true"
+    volumes:
+      - ${PROVIDER_DIR:-./.secrets/provider}:/private-provider:rw
+  worker:
+    environment:
+      LLM_PROVIDER_FILE: /private-provider/provider.json
+    volumes:
+      - ${PROVIDER_DIR:-./.secrets/provider}:/private-provider:ro

@@ -1,0 +1,25 @@
+# Separate project, separate .env and volumes. No paid provider or published mock.
+# Only for an isolated, fresh verification stack, never as a production overlay.
+services:
+  api:
+    environment: &fixture
+      LLM_API_KEY: isolated-test-credential
+      LLM_BASE_URL: http://fixture:8090/v1
+      LLM_MODEL: serial-fixture
+      LLM_TRANSPORT: http
+      NO_PROXY: "*"
+      AINOVEL_ISOLATED_TEST: "1"
+    depends_on:
+      fixture:
+        condition: service_started
+  worker:
+    environment: *fixture
+  fixture:
+    image: ainovel-api:${AINOVEL_TAG:-latest}
+    command: ["python", "/verify/serial_fixture.py"]
+    environment:
+      AINOVEL_ISOLATED_TEST: "1"
+    volumes:
+      - ./scripts/serial_fixture.py:/verify/serial_fixture.py:ro
+    mem_limit: 48m
+    restart: "no"
